@@ -2,319 +2,407 @@ import os
 import threading
 import tkinter as tk
 from tkinter import filedialog, messagebox
+import customtkinter as ctk
 import fitz  # PyMuPDF
 
 
-# --- 近未来サイバーパンク カラーパレット ---
-BG_DARK = "#060913"       # ベース背景（ディープスペース）
-BG_PANEL = "#0D1326"      # パネル背景
-BG_INPUT = "#131C36"      # 入力・リスト背景
-CYAN = "#00F0FF"          # メインアクセント（ネオンシアン）
-CYAN_DIM = "#007A85"      # 非アクティブ枠線
-MAGENTA = "#FF0055"       # 警告・強調アクセント
-GREEN = "#00FF9D"         # 完了・正常ステータス
-TEXT_MAIN = "#E0F7FA"     # メインテキスト
+# --- 外観・カラー定数（サイバーパンクHUD） ---
+ctk.set_appearance_mode("dark")
+
+BG_BASE = "#060913"       # ベース背景
+BG_PANEL = "#0C1222"      # パネル背景
+BG_INNER = "#121B33"      # 入力・サブ枠背景
+CYAN = "#00F0FF"          # メインネオン（シアン）
+CYAN_BORDER = "#008B99"   # パネル枠線
+GREEN = "#00FF9D"         # 正常・完了（ネオングリーン）
+MAGENTA = "#FF2A6D"       # 警告・実行中（ネオンマゼンタ）
+TEXT_MAIN = "#E2F1F8"     # メインテキスト
 TEXT_DIM = "#64748B"      # サブテキスト
 
 
-class CyberGhostApp:
-    def __init__(self, root: tk.Tk):
-        self.root = root
-        self.root.title("GHOST-ENGINE // v2.6 NEURAL PDF PROCESSOR")
-        self.root.geometry("760x620")
-        self.root.configure(bg=BG_DARK)
-        self.root.resizable(False, False)
+class CyberGhostCTkApp(ctk.CTk):
+    def __init__(self):
+        super().__init__()
 
-        self.selected_files = []
-        self.mode_var = tk.StringVar(value="compress")
-        self.preset_var = tk.StringVar(value="ebook")
-        self.dpi_var = tk.IntVar(value=150)
-        self.img_fmt_var = tk.StringVar(value="png")
+        self.title("GHOST-ENGINE // v3.0 NEURAL PDF PROCESSOR")
+
+        # 画面解像度・DPIスケーリングを考慮して見切れを防止
+        screen_w = self.winfo_screenwidth()
+        screen_h = self.winfo_screenheight()
+        win_w = min(880, int(screen_w * 0.90))
+        win_h = min(760, int(screen_h * 0.86))
+        self.geometry(f"{win_w}x{win_h}")
+        self.minsize(760, 620)
+        self.configure(fg_color=BG_BASE)
+
+        # 状態管理変数
+        self.selected_files: list[str] = []
         self.is_processing = False
-        self.scan_pos = 0
+        self.mode_map = {
+            "COMPRESS (PDF圧縮)": "compress",
+            "RASTERIZE (画像書き出し)": "image",
+            "MERGE (PDF結合)": "merge",
+            "CONVERT (PS/XPS→PDF)": "convert",
+        }
+        self.preset_map = {
+            "SCREEN (超軽量・72dpi)": (96, 72, 50),
+            "EBOOK (標準・150dpi)": (180, 150, 75),
+            "PRINTER (高画質・300dpi)": (350, 300, 90),
+        }
 
-        self._build_ui()
-        self._animate_hud()
+        self.current_mode = "compress"
+        self.preset_var = ctk.StringVar(value="EBOOK (標準・150dpi)")
+        self.img_fmt_var = ctk.StringVar(value="PNG")
+        self.dpi_var = ctk.IntVar(value=150)
 
-    def _build_ui(self):
-        # --- ヘッダー HUD ---
-        header = tk.Frame(self.root, bg=BG_DARK)
-        header.pack(fill="x", padx=20, pady=(15, 5))
+        self._build_layout()
 
-        tk.Label(
+    def _build_layout(self):
+        # --- 1. トップヘッダー（固定） ---
+        header = ctk.CTkFrame(self, fg_color=BG_BASE, corner_radius=0)
+        header.pack(fill="x", padx=20, pady=(14, 6))
+
+        ctk.CTkLabel(
             header,
             text="◈ GHOST-ENGINE // PDF CORE",
-            font=("Consolas", 16, "bold"),
-            fg=CYAN,
-            bg=BG_DARK,
+            font=ctk.CTkFont(family="Consolas", size=18, weight="bold"),
+            text_color=CYAN,
         ).pack(side="left")
 
-        self.status_badge = tk.Label(
+        self.header_badge = ctk.CTkLabel(
             header,
             text="[ SYSTEM ONLINE ]",
-            font=("Consolas", 10, "bold"),
-            fg=GREEN,
-            bg=BG_DARK,
+            font=ctk.CTkFont(family="Consolas", size=12, weight="bold"),
+            text_color=GREEN,
         )
-        self.status_badge.pack(side="right")
+        self.header_badge.pack(side="right")
 
-        # --- スキャンライン アニメーションバー ---
-        self.hud_canvas = tk.Canvas(
-            self.root, width=720, height=6, bg=BG_PANEL, highlightthickness=0
+        # --- 2. メインスクロール領域（低解像度環境でも見切れないよう保護） ---
+        self.main_scroll = ctk.CTkScrollableFrame(
+            self,
+            fg_color=BG_BASE,
+            scrollbar_button_color=BG_INNER,
+            scrollbar_button_hover_color=CYAN_BORDER,
         )
-        self.hud_canvas.pack(padx=20, pady=(0, 12))
-        self.scan_bar = self.hud_canvas.create_rectangle(0, 0, 120, 6, fill=CYAN, width=0)
+        self.main_scroll.pack(fill="both", expand=True, padx=12, pady=(0, 6))
 
-        # --- 1. ファイル選択モジュール ---
-        file_frame = self._create_hud_panel("01 // TARGET FILES")
-        file_frame.pack(fill="x", padx=20, pady=6)
+        # === パネル01: ファイル選択 ===
+        p_files = self._create_panel(self.main_scroll, "01 // TARGET FILES")
+        p_files.pack(fill="x", padx=8, pady=6)
 
-        btn_row = tk.Frame(file_frame, bg=BG_PANEL)
-        btn_row.pack(fill="x", padx=12, pady=(8, 4))
+        file_ctrl = ctk.CTkFrame(p_files, fg_color="transparent")
+        file_ctrl.pack(fill="x", padx=14, pady=(6, 6))
 
-        self._cyber_button(btn_row, "+ ADD FILES", self._add_files, CYAN).pack(side="left", padx=(0, 8))
-        self._cyber_button(btn_row, "× CLEAR", self._clear_files, MAGENTA).pack(side="left")
+        ctk.CTkButton(
+            file_ctrl,
+            text="+ ADD FILES",
+            width=120,
+            height=30,
+            corner_radius=6,
+            fg_color=BG_INNER,
+            hover_color="#005F6B",
+            border_width=1,
+            border_color=CYAN,
+            text_color=CYAN,
+            font=ctk.CTkFont(family="Consolas", size=12, weight="bold"),
+            command=self._add_files,
+        ).pack(side="left", padx=(0, 8))
 
-        self.file_count_lbl = tk.Label(
-            btn_row,
-            text="0 FILE(S) LOADED",
-            font=("Consolas", 9),
-            fg=TEXT_DIM,
-            bg=BG_PANEL,
+        ctk.CTkButton(
+            file_ctrl,
+            text="× CLEAR",
+            width=100,
+            height=30,
+            corner_radius=6,
+            fg_color=BG_INNER,
+            hover_color="#590D22",
+            border_width=1,
+            border_color=MAGENTA,
+            text_color=MAGENTA,
+            font=ctk.CTkFont(family="Consolas", size=12, weight="bold"),
+            command=self._clear_files,
+        ).pack(side="left")
+
+        self.file_count_lbl = ctk.CTkLabel(
+            file_ctrl,
+            text="0 FILE(S) QUEUED",
+            font=ctk.CTkFont(family="Consolas", size=11),
+            text_color=TEXT_DIM,
         )
         self.file_count_lbl.pack(side="right")
 
-        self.file_listbox = tk.Listbox(
-            file_frame,
-            height=4,
-            bg=BG_INPUT,
-            fg=TEXT_MAIN,
-            selectbackground=CYAN_DIM,
-            selectforeground="#FFFFFF",
-            font=("Consolas", 9),
-            bd=0,
-            highlightthickness=1,
-            highlightbackground=CYAN_DIM,
-        )
-        self.file_listbox.pack(fill="x", padx=12, pady=(4, 10))
-
-        # --- 2. 処理モード選択モジュール ---
-        mode_frame = self._create_hud_panel("02 // OPERATION MODE (GS PRESET EMULATION)")
-        mode_frame.pack(fill="x", padx=20, pady=6)
-
-        modes_grid = tk.Frame(mode_frame, bg=BG_PANEL)
-        modes_grid.pack(fill="x", padx=12, pady=8)
-
-        modes = [
-            ("COMPRESS (PDF軽量化)", "compress"),
-            ("RASTERIZE (画像書き出し)", "image"),
-            ("MERGE (複数PDF結合)", "merge"),
-            ("CONVERT (PS/XPS→PDF)", "convert"),
-        ]
-        for idx, (label, val) in enumerate(modes):
-            rb = tk.Radiobutton(
-                modes_grid,
-                text=label,
-                variable=self.mode_var,
-                value=val,
-                command=self._update_options_ui,
-                font=("Consolas", 10, "bold"),
-                fg=TEXT_MAIN,
-                bg=BG_PANEL,
-                selectcolor=BG_DARK,
-                activebackground=BG_PANEL,
-                activeforeground=CYAN,
-                indicatoron=True,
-            )
-            rb.grid(row=0, column=idx, padx=8, sticky="w")
-
-        # 動的オプションエリア
-        self.opt_container = tk.Frame(mode_frame, bg=BG_INPUT, highlightthickness=1, highlightbackground=CYAN_DIM)
-        self.opt_container.pack(fill="x", padx=12, pady=(2, 10))
-        self._update_options_ui()
-
-        # --- 3. 実行トリガー ---
-        exec_frame = tk.Frame(self.root, bg=BG_DARK)
-        exec_frame.pack(fill="x", padx=20, pady=8)
-
-        self.run_btn = self._cyber_button(
-            exec_frame,
-            "⚡ EXECUTE SEQUENCE",
-            self._start_processing,
-            GREEN,
-            font_size=12,
-            pady=8,
-        )
-        self.run_btn.pack(fill="x")
-
-        # --- 4. ターミナルログ出力 ---
-        log_frame = self._create_hud_panel("03 // TELEMETRY LOG")
-        log_frame.pack(fill="both", expand=True, padx=20, pady=(6, 16))
-
-        self.log_text = tk.Text(
-            log_frame,
-            height=8,
-            bg="#04060D",
-            fg=GREEN,
-            font=("Consolas", 9),
-            bd=0,
-            padx=10,
-            pady=8,
+        self.file_box = ctk.CTkTextbox(
+            p_files,
+            height=90,
+            corner_radius=6,
+            fg_color=BG_INNER,
+            border_width=1,
+            border_color="#1E293B",
+            text_color=TEXT_MAIN,
+            font=ctk.CTkFont(family="Consolas", size=12),
             state="disabled",
         )
-        self.log_text.pack(fill="both", expand=True, padx=10, pady=8)
+        self.file_box.pack(fill="x", padx=14, pady=(0, 12))
+
+        # === パネル02: 処理モード & オプション ===
+        p_mode = self._create_panel(self.main_scroll, "02 // OPERATION MODE")
+        p_mode.pack(fill="x", padx=8, pady=6)
+
+        self.mode_seg = ctk.CTkSegmentedButton(
+            p_mode,
+            values=list(self.mode_map.keys()),
+            command=self._on_mode_change,
+            height=34,
+            corner_radius=6,
+            fg_color=BG_INNER,
+            selected_color="#006D77",
+            selected_hover_color="#008B99",
+            unselected_color=BG_INNER,
+            unselected_hover_color="#1B2644",
+            text_color=TEXT_MAIN,
+            font=ctk.CTkFont(family="Consolas", size=12, weight="bold"),
+        )
+        self.mode_seg.set("COMPRESS (PDF圧縮)")
+        self.mode_seg.pack(fill="x", padx=14, pady=(6, 8))
+
+        self.opt_frame = ctk.CTkFrame(
+            p_mode,
+            fg_color=BG_INNER,
+            corner_radius=6,
+            border_width=1,
+            border_color="#1E293B",
+        )
+        self.opt_frame.pack(fill="x", padx=14, pady=(0, 12))
+        self._render_options()
+
+        # === 実行トリガーボタン ===
+        self.run_btn = ctk.CTkButton(
+            self.main_scroll,
+            text="⚡ EXECUTE SEQUENCE",
+            height=42,
+            corner_radius=8,
+            fg_color="#052E24",
+            hover_color="#0A4F3E",
+            border_width=1,
+            border_color=GREEN,
+            text_color=GREEN,
+            font=ctk.CTkFont(family="Consolas", size=14, weight="bold"),
+            command=self._start_processing,
+        )
+        self.run_btn.pack(fill="x", padx=8, pady=8)
+
+        # === パネル03: テレメトリログ ===
+        p_log = self._create_panel(self.main_scroll, "03 // TELEMETRY LOG")
+        p_log.pack(fill="both", expand=True, padx=8, pady=6)
+
+        self.log_box = ctk.CTkTextbox(
+            p_log,
+            height=135,
+            corner_radius=6,
+            fg_color="#04060E",
+            border_width=1,
+            border_color="#1E293B",
+            text_color=GREEN,
+            font=ctk.CTkFont(family="Consolas", size=11),
+            state="disabled",
+        )
+        self.log_box.pack(fill="both", expand=True, padx=14, pady=(6, 12))
         self._log("CORE INITIALIZED. READY FOR INPUT.")
 
-    def _create_hud_panel(self, title: str) -> tk.Frame:
-        outer = tk.Frame(
-            self.root,
-            bg=BG_PANEL,
-            highlightthickness=1,
-            highlightbackground=CYAN_DIM,
+        # --- 3. 最下部固定ステータスバー ---
+        status_bar = ctk.CTkFrame(
+            self,
+            height=38,
+            corner_radius=0,
+            fg_color=BG_PANEL,
+            border_width=1,
+            border_color="#1E293B",
         )
-        header = tk.Frame(outer, bg=BG_PANEL)
-        header.pack(fill="x", padx=10, pady=(6, 0))
-        tk.Label(
-            header,
-            text=title,
-            font=("Consolas", 9, "bold"),
-            fg=CYAN,
-            bg=BG_PANEL,
-        ).pack(side="left")
-        return outer
+        status_bar.pack(fill="x", side="bottom")
+        status_bar.pack_propagate(False)
 
-    def _cyber_button(self, parent, text, command, accent, font_size=9, pady=4):
-        btn = tk.Button(
+        self.status_label = ctk.CTkLabel(
+            status_bar,
+            text="● IDLE // 待機中",
+            font=ctk.CTkFont(family="Consolas", size=11, weight="bold"),
+            text_color=CYAN,
+        )
+        self.status_label.pack(side="left", padx=16)
+
+        self.percent_label = ctk.CTkLabel(
+            status_bar,
+            text="0%",
+            width=45,
+            anchor="e",
+            font=ctk.CTkFont(family="Consolas", size=11, weight="bold"),
+            text_color=TEXT_MAIN,
+        )
+        self.percent_label.pack(side="right", padx=(6, 16))
+
+        self.progress_bar = ctk.CTkProgressBar(
+            status_bar,
+            width=220,
+            height=10,
+            corner_radius=5,
+            fg_color=BG_INNER,
+            progress_color=CYAN,
+        )
+        self.progress_bar.set(0.0)
+        self.progress_bar.pack(side="right", padx=6)
+
+    def _create_panel(self, parent, title: str) -> ctk.CTkFrame:
+        frame = ctk.CTkFrame(
             parent,
-            text=text,
-            command=command,
-            font=("Consolas", font_size, "bold"),
-            fg=accent,
-            bg=BG_INPUT,
-            activeforeground=BG_DARK,
-            activebackground=accent,
-            relief="flat",
-            bd=0,
-            padx=14,
-            pady=pady,
-            cursor="hand2",
-            highlightthickness=1,
-            highlightbackground=accent,
+            fg_color=BG_PANEL,
+            corner_radius=10,
+            border_width=1,
+            border_color=CYAN_BORDER,
         )
-        btn.bind("<Enter>", lambda e: btn.configure(bg=accent, fg=BG_DARK))
-        btn.bind("<Leave>", lambda e: btn.configure(bg=BG_INPUT, fg=accent))
-        return btn
+        ctk.CTkLabel(
+            frame,
+            text=title,
+            font=ctk.CTkFont(family="Consolas", size=11, weight="bold"),
+            text_color=CYAN,
+        ).pack(anchor="w", padx=14, pady=(8, 0))
+        return frame
 
-    def _update_options_ui(self):
-        for w in self.opt_container.winfo_children():
+    def _on_mode_change(self, selected_label: str):
+        self.current_mode = self.mode_map[selected_label]
+        self._render_options()
+
+    def _render_options(self):
+        for w in self.opt_frame.winfo_children():
             w.destroy()
 
-        mode = self.mode_var.get()
-        inner = tk.Frame(self.opt_container, bg=BG_INPUT)
-        inner.pack(fill="x", padx=10, pady=8)
+        row = ctk.CTkFrame(self.opt_frame, fg_color="transparent")
+        row.pack(fill="x", padx=12, pady=10)
 
-        if mode == "compress":
-            tk.Label(inner, text="COMPRESSION LEVEL:", font=("Consolas", 9, "bold"), fg=CYAN, bg=BG_INPUT).pack(side="left", padx=(0, 10))
-            presets = [
-                ("SCREEN (超軽量・72dpi)", "screen"),
-                ("EBOOK (標準・150dpi)", "ebook"),
-                ("PRINTER (高画質・300dpi)", "printer"),
-            ]
-            for label, val in presets:
-                tk.Radiobutton(
-                    inner,
-                    text=label,
-                    variable=self.preset_var,
-                    value=val,
-                    font=("Consolas", 9),
-                    fg=TEXT_MAIN,
-                    bg=BG_INPUT,
-                    selectcolor=BG_DARK,
-                    activebackground=BG_INPUT,
-                    activeforeground=CYAN,
-                ).pack(side="left", padx=8)
+        if self.current_mode == "compress":
+            ctk.CTkLabel(
+                row,
+                text="PRESET:",
+                font=ctk.CTkFont(family="Consolas", size=11, weight="bold"),
+                text_color=CYAN,
+            ).pack(side="left", padx=(0, 10))
 
-        elif mode == "image":
-            tk.Label(inner, text="FORMAT:", font=("Consolas", 9, "bold"), fg=CYAN, bg=BG_INPUT).pack(side="left", padx=(0, 6))
-            for fmt in ("png", "jpg"):
-                tk.Radiobutton(
-                    inner,
-                    text=fmt.upper(),
-                    variable=self.img_fmt_var,
-                    value=fmt,
-                    font=("Consolas", 9),
-                    fg=TEXT_MAIN,
-                    bg=BG_INPUT,
-                    selectcolor=BG_DARK,
-                    activebackground=BG_INPUT,
-                ).pack(side="left", padx=4)
+            preset_seg = ctk.CTkSegmentedButton(
+                row,
+                values=list(self.preset_map.keys()),
+                variable=self.preset_var,
+                height=28,
+                corner_radius=6,
+                fg_color=BG_BASE,
+                selected_color="#006D77",
+                selected_hover_color="#008B99",
+                unselected_color=BG_BASE,
+                text_color=TEXT_MAIN,
+                font=ctk.CTkFont(family="Consolas", size=11),
+            )
+            preset_seg.pack(side="left", fill="x", expand=True)
 
-            tk.Label(inner, text="  DPI:", font=("Consolas", 9, "bold"), fg=CYAN, bg=BG_INPUT).pack(side="left", padx=(12, 4))
-            tk.Scale(
-                inner,
+        elif self.current_mode == "image":
+            ctk.CTkLabel(
+                row,
+                text="FORMAT:",
+                font=ctk.CTkFont(family="Consolas", size=11, weight="bold"),
+                text_color=CYAN,
+            ).pack(side="left", padx=(0, 8))
+
+            fmt_seg = ctk.CTkSegmentedButton(
+                row,
+                values=["PNG", "JPG"],
+                variable=self.img_fmt_var,
+                width=120,
+                height=28,
+                fg_color=BG_BASE,
+                selected_color="#006D77",
+                font=ctk.CTkFont(family="Consolas", size=11, weight="bold"),
+            )
+            fmt_seg.pack(side="left", padx=(0, 18))
+
+            self.dpi_lbl = ctk.CTkLabel(
+                row,
+                text=f"DPI: {self.dpi_var.get()}",
+                width=75,
+                font=ctk.CTkFont(family="Consolas", size=11, weight="bold"),
+                text_color=CYAN,
+            )
+            self.dpi_lbl.pack(side="left")
+
+            slider = ctk.CTkSlider(
+                row,
                 from_=72,
                 to=300,
-                orient="horizontal",
+                number_of_steps=38,
                 variable=self.dpi_var,
-                bg=BG_INPUT,
-                fg=TEXT_MAIN,
-                troughcolor=BG_DARK,
-                highlightthickness=0,
-                length=180,
+                progress_color=CYAN,
+                button_color=CYAN,
+                button_hover_color=GREEN,
+                command=lambda v: self.dpi_lbl.configure(text=f"DPI: {int(v)}"),
+            )
+            slider.pack(side="left", fill="x", expand=True, padx=(8, 4))
+
+        elif self.current_mode == "merge":
+            ctk.CTkLabel(
+                row,
+                text="▸ キューに追加された順（上から順）に1つのPDFへ高速結合します。",
+                font=ctk.CTkFont(family="Consolas", size=11),
+                text_color=TEXT_MAIN,
             ).pack(side="left")
 
-        elif mode == "merge":
-            tk.Label(
-                inner,
-                text="▸ リストの上から順に1つのPDFへ高速結合します。",
-                font=("Consolas", 9),
-                fg=TEXT_MAIN,
-                bg=BG_INPUT,
-            ).pack(side="left")
-
-        elif mode == "convert":
-            tk.Label(
-                inner,
-                text="▸ PostScript(.ps) / XPS(.xps) / EPUB 等をPDFへ変換します。",
-                font=("Consolas", 9),
-                fg=TEXT_MAIN,
-                bg=BG_INPUT,
+        elif self.current_mode == "convert":
+            ctk.CTkLabel(
+                row,
+                text="▸ PostScript (.ps/.eps) / XPS (.xps) / EPUB をPDF形式へ変換します。",
+                font=ctk.CTkFont(family="Consolas", size=11),
+                text_color=TEXT_MAIN,
             ).pack(side="left")
 
     def _add_files(self):
         paths = filedialog.askopenfilenames(
-            title="Select Target Files",
+            title="処理対象ファイルを選択",
             filetypes=[
                 ("Supported Documents", "*.pdf *.ps *.eps *.xps *.epub"),
                 ("PDF Files", "*.pdf"),
                 ("All Files", "*.*"),
             ],
         )
+        added = 0
         for p in paths:
             if p not in self.selected_files:
                 self.selected_files.append(p)
-                self.file_listbox.insert("end", f" ▸ {os.path.basename(p)}  ({self._fmt_size(os.path.getsize(p))})")
-        self.file_count_lbl.configure(text=f"{len(self.selected_files)} FILE(S) LOADED")
+                added += 1
+        if added > 0:
+            self._refresh_file_box()
+            self._log(f"ADDED {added} FILE(S) TO QUEUE.")
 
     def _clear_files(self):
         self.selected_files.clear()
-        self.file_listbox.delete(0, "end")
-        self.file_count_lbl.configure(text="0 FILE(S) LOADED")
+        self._refresh_file_box()
+        self._update_status(0.0, "● IDLE // キューをクリアしました", CYAN)
         self._log("TARGET QUEUE CLEARED.")
 
-    def _log(self, msg: str):
-        self.log_text.configure(state="normal")
-        self.log_text.insert("end", f"> {msg}\n")
-        self.log_text.see("end")
-        self.log_text.configure(state="disabled")
+    def _refresh_file_box(self):
+        self.file_box.configure(state="normal")
+        self.file_box.delete("1.0", "end")
+        for idx, p in enumerate(self.selected_files, start=1):
+            size_str = self._fmt_size(os.path.getsize(p))
+            self.file_box.insert("end", f"[{idx:02d}] {os.path.basename(p)}  ({size_str})\n")
+        self.file_box.configure(state="disabled")
+        self.file_count_lbl.configure(text=f"{len(self.selected_files)} FILE(S) QUEUED")
 
-    def _animate_hud(self):
-        speed = 14 if self.is_processing else 4
-        color = GREEN if self.is_processing else CYAN
-        self.hud_canvas.itemconfigure(self.scan_bar, fill=color)
-        self.scan_pos = (self.scan_pos + speed) % 840
-        self.hud_canvas.coords(self.scan_bar, self.scan_pos - 120, 0, self.scan_pos, 6)
-        self.root.after(30, self._animate_hud)
+    def _log(self, msg: str):
+        self.log_box.configure(state="normal")
+        self.log_box.insert("end", f"> {msg}\n")
+        self.log_box.see("end")
+        self.log_box.configure(state="disabled")
+
+    def _update_status(self, progress: float, text: str, color: str = CYAN):
+        clamped = max(0.0, min(1.0, progress))
+        self.progress_bar.set(clamped)
+        self.progress_bar.configure(progress_color=color)
+        self.percent_label.configure(text=f"{int(clamped * 100)}%")
+        self.status_label.configure(text=text, text_color=color)
 
     def _start_processing(self):
         if self.is_processing:
@@ -328,12 +416,15 @@ class CyberGhostApp:
             return
 
         self.is_processing = True
-        self.status_badge.configure(text="[ PROCESSING... ]", fg=MAGENTA)
-        threading.Thread(target=self._run_worker, args=(out_dir,), daemon=True).start()
+        self.run_btn.configure(state="disabled", text="⏳ PROCESSING SEQUENCE...")
+        self.header_badge.configure(text="[ PROCESSING... ]", text_color=MAGENTA)
+        self._update_status(0.0, "⚡ INITIALIZING // 処理を開始しています...", MAGENTA)
 
-    def _run_worker(self, out_dir: str):
-        mode = self.mode_var.get()
+        threading.Thread(target=self._worker, args=(out_dir,), daemon=True).start()
+
+    def _worker(self, out_dir: str):
         try:
+            mode = self.current_mode
             if mode == "compress":
                 self._task_compress(out_dir)
             elif mode == "image":
@@ -342,79 +433,122 @@ class CyberGhostApp:
                 self._task_merge(out_dir)
             elif mode == "convert":
                 self._task_convert(out_dir)
-            self._log("SEQUENCE COMPLETE. ALL TASKS FINISHED.")
+
+            self.after(0, lambda: self._update_status(1.0, "✔ COMPLETE // 全処理が完了しました", GREEN))
+            self.after(0, lambda: self._log("SEQUENCE COMPLETE. ALL TASKS FINISHED."))
         except Exception as e:
-            self._log(f"[ERROR] {e}")
+            err_msg = str(e)
+            self.after(0, lambda: self._update_status(0.0, f"✖ ERROR // {err_msg[:45]}", MAGENTA))
+            self.after(0, lambda: self._log(f"[ERROR] {err_msg}"))
         finally:
             self.is_processing = False
-            self.root.after(0, lambda: self.status_badge.configure(text="[ SYSTEM ONLINE ]", fg=GREEN))
+            self.after(0, lambda: self.run_btn.configure(state="normal", text="⚡ EXECUTE SEQUENCE"))
+            self.after(0, lambda: self.header_badge.configure(text="[ SYSTEM ONLINE ]", text_color=GREEN))
 
     def _task_compress(self, out_dir: str):
-        # GhostScriptの -dPDFSETTINGS 相当のパラメータマッピング
-        preset_map = {
-            "screen": (96, 72, 50),    # (閾値DPI, 変換後DPI, JPEG品質)
-            "ebook": (180, 150, 75),
-            "printer": (350, 300, 90),
-        }
-        thresh, target_dpi, quality = preset_map[self.preset_var.get()]
+        thresh, target_dpi, quality = self.preset_map[self.preset_var.get()]
+        total = len(self.selected_files)
 
-        for path in self.selected_files:
-            base = os.path.splitext(os.path.basename(path))[0]
+        for idx, path in enumerate(self.selected_files):
+            fname = os.path.basename(path)
+            prog = idx / total
+            self.after(
+                0,
+                lambda p=prog, f=fname, i=idx + 1: self._update_status(
+                    p, f"⚡ COMPRESSING [{i}/{total}] {f}", MAGENTA
+                ),
+            )
+
+            base = os.path.splitext(fname)[0]
             out_path = os.path.join(out_dir, f"{base}_optimized.pdf")
             orig_size = os.path.getsize(path)
 
-            doc = fitz.open(path)
-            if hasattr(doc, "rewrite_images"):
-                doc.rewrite_images(
-                    dpi_threshold=thresh,
-                    dpi_target=target_dpi,
-                    quality=quality,
-                )
-            doc.save(out_path, garbage=4, deflate=True, clean=True)
-            doc.close()
+            with fitz.open(path) as doc:
+                if hasattr(doc, "rewrite_images"):
+                    doc.rewrite_images(
+                        dpi_threshold=thresh,
+                        dpi_target=target_dpi,
+                        quality=quality,
+                    )
+                doc.save(out_path, garbage=4, deflate=True, clean=True)
 
             new_size = os.path.getsize(out_path)
             ratio = (1 - new_size / orig_size) * 100 if orig_size > 0 else 0
-            self._log(
+            msg = (
                 f"COMPRESSED: {os.path.basename(out_path)} | "
                 f"{self._fmt_size(orig_size)} -> {self._fmt_size(new_size)} ({ratio:.1f}% SAVED)"
             )
+            self.after(0, lambda m=msg: self._log(m))
 
     def _task_rasterize(self, out_dir: str):
-        dpi = self.dpi_var.get()
-        fmt = self.img_fmt_var.get()
-        for path in self.selected_files:
-            base = os.path.splitext(os.path.basename(path))[0]
-            doc = fitz.open(path)
-            for i, page in enumerate(doc):
-                pix = page.get_pixmap(dpi=dpi)
-                out_img = os.path.join(out_dir, f"{base}_p{i+1:03d}.{fmt}")
-                pix.save(out_img)
-            self._log(f"RASTERIZED: {os.path.basename(path)} -> {len(doc)} {fmt.upper()} page(s) @ {dpi}DPI")
-            doc.close()
+        dpi = int(self.dpi_var.get())
+        fmt = self.img_fmt_var.get().lower()
+        total_files = len(self.selected_files)
+
+        for f_idx, path in enumerate(self.selected_files):
+            fname = os.path.basename(path)
+            base = os.path.splitext(fname)[0]
+            with fitz.open(path) as doc:
+                page_count = len(doc)
+                for p_idx, page in enumerate(doc):
+                    prog = (f_idx + (p_idx / max(1, page_count))) / total_files
+                    self.after(
+                        0,
+                        lambda pr=prog, f=fname, p=p_idx + 1, pc=page_count: self._update_status(
+                            pr, f"⚡ RASTERIZING {f} (Page {p}/{pc})", MAGENTA
+                        ),
+                    )
+                    pix = page.get_pixmap(dpi=dpi)
+                    pix.save(os.path.join(out_dir, f"{base}_p{p_idx + 1:03d}.{fmt}"))
+
+            msg = f"RASTERIZED: {fname} -> {page_count} {fmt.upper()} page(s) @ {dpi}DPI"
+            self.after(0, lambda m=msg: self._log(m))
 
     def _task_merge(self, out_dir: str):
         if len(self.selected_files) < 2:
-            self._log("[WARN] 結合には2つ以上のPDFが必要です。")
+            self.after(0, lambda: self._log("[WARN] 結合には2つ以上のファイルが必要です。"))
             return
-        merged = fitz.open()
-        for path in self.selected_files:
-            with fitz.open(path) as src:
-                merged.insert_pdf(src)
-        out_path = os.path.join(out_dir, "merged_output.pdf")
-        merged.save(out_path, garbage=3, deflate=True)
-        merged.close()
-        self._log(f"MERGED: {len(self.selected_files)} files -> {out_path}")
+
+        total = len(self.selected_files)
+        with fitz.open() as merged:
+            for idx, path in enumerate(self.selected_files):
+                fname = os.path.basename(path)
+                prog = idx / total
+                self.after(
+                    0,
+                    lambda p=prog, f=fname, i=idx + 1: self._update_status(
+                        p, f"⚡ MERGING [{i}/{total}] {f}", MAGENTA
+                    ),
+                )
+                with fitz.open(path) as src:
+                    merged.insert_pdf(src)
+
+            self.after(0, lambda: self._update_status(0.9, "⚡ SAVING MERGED PDF...", MAGENTA))
+            out_path = os.path.join(out_dir, "merged_output.pdf")
+            merged.save(out_path, garbage=3, deflate=True)
+
+        self.after(0, lambda: self._log(f"MERGED: {total} files -> {out_path}"))
 
     def _task_convert(self, out_dir: str):
-        for path in self.selected_files:
-            base = os.path.splitext(os.path.basename(path))[0]
+        total = len(self.selected_files)
+        for idx, path in enumerate(self.selected_files):
+            fname = os.path.basename(path)
+            prog = idx / total
+            self.after(
+                0,
+                lambda p=prog, f=fname, i=idx + 1: self._update_status(
+                    p, f"⚡ CONVERTING [{i}/{total}] {f}", MAGENTA
+                ),
+            )
+
+            base = os.path.splitext(fname)[0]
             out_path = os.path.join(out_dir, f"{base}_converted.pdf")
             with fitz.open(path) as src:
                 pdf_bytes = src.convert_to_pdf()
             with fitz.open("pdf", pdf_bytes) as out_doc:
                 out_doc.save(out_path, garbage=3, deflate=True)
-            self._log(f"CONVERTED: {os.path.basename(path)} -> {os.path.basename(out_path)}")
+
+            self.after(0, lambda f=fname, o=os.path.basename(out_path): self._log(f"CONVERTED: {f} -> {o}"))
 
     @staticmethod
     def _fmt_size(size_bytes: int) -> str:
@@ -426,6 +560,5 @@ class CyberGhostApp:
 
 
 if __name__ == "__main__":
-    root = tk.Tk()
-    app = CyberGhostApp(root)
-    root.mainloop()
+    app = CyberGhostCTkApp()
+    app.mainloop()
