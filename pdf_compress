@@ -15,7 +15,7 @@ import fitz  # PyMuPDF
 # ==============================================================================
 # WebマニュアルURL（ご自身で作成したマニュアルのリンクに書き換えてください）
 # ==============================================================================
-MANUAL_URL = "https://example.com/ghost-engine/manual"
+MANUAL_URL = "https://example.com/pdf-processor/manual"
 
 
 # --- 外観・カラー定数（サイバーパンクHUD） ---
@@ -43,33 +43,24 @@ def build_cyber_icon_bytes() -> tuple[bytes, bytes]:
         for x in range(size):
             dx = abs(x - cx)
             dy = abs(y - cy)
-            # マンハッタン距離（ひし形HUDフレーム）とユークリッド距離（コア発光）
             diamond = dx + dy
             dist = (dx * dx + dy * dy) ** 0.5
 
             if diamond > 30.5:
-                # 角丸・ひし形外側の透過領域
                 r, g, b, a = 0, 0, 0, 0
             elif 27.5 <= diamond <= 30.5:
-                # 外周ネオンシアンリング
                 r, g, b, a = 0, 240, 255, 255
             elif 23.0 <= diamond < 27.5:
-                # ダークスペースギャップ
                 r, g, b, a = 6, 9, 19, 255
             elif 19.5 <= diamond < 23.0:
-                # インナーフレーム
                 r, g, b, a = 0, 139, 153, 255
             elif dist <= 6.5:
-                # 中心のコア（ネオングリーン〜ホワイト発光）
                 r, g, b, a = 180, 255, 235, 255
             elif dist <= 11.5:
-                # コア周囲のネオンシアンオーラ
                 r, g, b, a = 0, 240, 255, 255
             elif (dx < 1.5 or dy < 1.5) and 11.5 < diamond < 19.5:
-                # 十字レティクルライン
                 r, g, b, a = 0, 190, 210, 255
             else:
-                # 内部ダークパネル
                 r, g, b, a = 12, 18, 34, 255
 
             rows.extend((r, g, b, a))
@@ -86,18 +77,17 @@ def build_cyber_icon_bytes() -> tuple[bytes, bytes]:
         + png_chunk(b"IEND", b"")
     )
 
-    # PNG内包型のWindows用ICOコンテナを構築
     ico_header = struct.pack("<HHH", 0, 1, 1)
     ico_entry = struct.pack("<BBBBHHII", size, size, 0, 0, 1, 32, len(png_data), 22)
     ico_data = ico_header + ico_entry + png_data
     return png_data, ico_data
 
 
-class CyberGhostCTkApp(ctk.CTk):
+class NeuralPdfApp(ctk.CTk):
     def __init__(self):
         super().__init__()
 
-        self.title("GHOST-ENGINE // v3.5 NEURAL PDF PROCESSOR")
+        self.title("NEURAL PDF PROCESSOR // v3.6")
 
         # 画面解像度に合わせて初期サイズを調整（見切れ防止）
         screen_w = self.winfo_screenwidth()
@@ -108,7 +98,7 @@ class CyberGhostCTkApp(ctk.CTk):
         self.minsize(800, 630)
         self.configure(fg_color=BG_BASE)
 
-        # オリジナルアイコン生成＆適用（CTkデフォルト上書き対策のため遅延再適用も実行）
+        # オリジナルアイコン生成＆適用
         self._icon_photo = None
         self._ico_path = None
         self._init_custom_icon()
@@ -127,7 +117,7 @@ class CyberGhostCTkApp(ctk.CTk):
             "CONVERT (変換)": "convert",
         }
         self.preset_map = {
-            "FAST (構造のみ・爆速)": None,
+            "FAST (構造のみ・高速)": None,
             "SCREEN (超軽量・72dpi)": (96, 72, 50),
             "EBOOK (標準・150dpi)": (180, 150, 75),
             "PRINTER (高画質・300dpi)": (350, 300, 90),
@@ -151,7 +141,7 @@ class CyberGhostCTkApp(ctk.CTk):
         try:
             png_bytes, ico_bytes = build_cyber_icon_bytes()
             self._icon_photo = tk.PhotoImage(data=png_bytes)
-            ico_file = os.path.join(tempfile.gettempdir(), "ghost_engine_hud.ico")
+            ico_file = os.path.join(tempfile.gettempdir(), "neural_pdf_hud.ico")
             with open(ico_file, "wb") as f:
                 f.write(ico_bytes)
             self._ico_path = ico_file
@@ -175,20 +165,16 @@ class CyberGhostCTkApp(ctk.CTk):
 
         ctk.CTkLabel(
             header,
-            text="◈ GHOST-ENGINE // PDF CORE",
+            text="◈ NEURAL PDF PROCESSOR // CORE",
             font=ctk.CTkFont(family="Consolas", size=18, weight="bold"),
             text_color=CYAN,
         ).pack(side="left")
 
-        # 右側エリア：Webマニュアルボタン ＋ オンラインバッジ
-        right_box = ctk.CTkFrame(header, fg_color="transparent")
-        right_box.pack(side="right")
-
         ctk.CTkButton(
-            right_box,
+            header,
             text="? MANUAL",
             width=96,
-            height=26,
+            height=28,
             corner_radius=6,
             fg_color=BG_INNER,
             hover_color="#005F6B",
@@ -197,15 +183,7 @@ class CyberGhostCTkApp(ctk.CTk):
             text_color=CYAN,
             font=ctk.CTkFont(family="Consolas", size=11, weight="bold"),
             command=self._open_manual,
-        ).pack(side="right", padx=(12, 0))
-
-        self.header_badge = ctk.CTkLabel(
-            right_box,
-            text="[ SYSTEM ONLINE ]",
-            font=ctk.CTkFont(family="Consolas", size=12, weight="bold"),
-            text_color=GREEN,
-        )
-        self.header_badge.pack(side="right")
+        ).pack(side="right")
 
         # --- 2. メインスクロール領域 ---
         self.main_scroll = ctk.CTkScrollableFrame(
@@ -582,7 +560,6 @@ class CyberGhostCTkApp(ctk.CTk):
         self.is_processing = True
         self._last_ui_ts = 0.0
         self.run_btn.configure(state="disabled", text="⏳ PROCESSING SEQUENCE...")
-        self.header_badge.configure(text="[ PROCESSING... ]", text_color=MAGENTA)
         self._update_status(0.0, "⚡ INITIALIZING // 処理を開始しています...", MAGENTA)
 
         threading.Thread(target=self._worker, args=(out_dir,), daemon=True).start()
@@ -612,7 +589,6 @@ class CyberGhostCTkApp(ctk.CTk):
         finally:
             self.is_processing = False
             self.after(0, lambda: self.run_btn.configure(state="normal", text="⚡ EXECUTE SEQUENCE"))
-            self.after(0, lambda: self.header_badge.configure(text="[ SYSTEM ONLINE ]", text_color=GREEN))
 
     def _task_compress(self, out_dir: str):
         preset_cfg = self.preset_map[self.preset_var.get()]
@@ -730,9 +706,8 @@ class CyberGhostCTkApp(ctk.CTk):
 
             with fitz.open(path) as doc:
                 total_pages = len(doc)
-                toc = doc.get_toc(simple=True)  # [[lvl, title, page], ...]
+                toc = doc.get_toc(simple=True)
 
-                # 指定レベル以下で有効なページ番号を持つ項番を抽出
                 entries = [
                     (lvl, title.strip(), max(0, min(total_pages - 1, page - 1)))
                     for lvl, title, page in toc
@@ -748,13 +723,11 @@ class CyberGhostCTkApp(ctk.CTk):
                     )
                     continue
 
-                # 同一ページに複数見出しが連続する場合の重複整理（先頭の見出しを優先）
                 dedup_entries: list[tuple[int, str, int]] = []
                 for lvl, title, start_p in entries:
                     if not dedup_entries or start_p > dedup_entries[-1][2]:
                         dedup_entries.append((lvl, title, start_p))
 
-                # 開始・終了ページ区間の構築
                 sections: list[tuple[str, int, int]] = []
                 if dedup_entries[0][2] > 0:
                     sections.append(("FRONT_MATTER", 0, dedup_entries[0][2] - 1))
@@ -901,5 +874,5 @@ class CyberGhostCTkApp(ctk.CTk):
 
 
 if __name__ == "__main__":
-    app = CyberGhostCTkApp()
+    app = NeuralPdfApp()
     app.mainloop()
