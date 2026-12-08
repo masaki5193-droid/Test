@@ -1,784 +1,431 @@
 import os
-import shutil
-import subprocess
-import sys
 import threading
 import tkinter as tk
-from pathlib import Path
-from tkinter import filedialog, messagebox, ttk
+from tkinter import filedialog, messagebox
+import fitz  # PyMuPDF
 
 
-# プリセットごとの推奨初期値
-PRESET_CONFIGS = {
-    "/screen (超軽量・画面閲覧: 72dpi)": {
-        "pdfsettings": "/screen",
-        "color_dpi": 72,
-        "gray_dpi": 72,
-        "mono_dpi": 150,
-        "jpeg_q": 45,
-        "downsample_type": "Bicubic",
-        "codec": "JPEG (高圧縮)",
-    },
-    "/ebook (バランス・標準: 150dpi)": {
-        "pdfsettings": "/ebook",
-        "color_dpi": 150,
-        "gray_dpi": 150,
-        "mono_dpi": 300,
-        "jpeg_q": 65,
-        "downsample_type": "Bicubic",
-        "codec": "自動 (AutoFilter)",
-    },
-    "/printer (高品質・印刷向け: 300dpi)": {
-        "pdfsettings": "/printer",
-        "color_dpi": 300,
-        "gray_dpi": 300,
-        "mono_dpi": 600,
-        "jpeg_q": 85,
-        "downsample_type": "Bicubic",
-        "codec": "自動 (AutoFilter)",
-    },
-    "/prepress (最高品質・商業印刷: 300dpi)": {
-        "pdfsettings": "/prepress",
-        "color_dpi": 300,
-        "gray_dpi": 300,
-        "mono_dpi": 600,
-        "jpeg_q": 95,
-        "downsample_type": "Bicubic",
-        "codec": "自動 (AutoFilter)",
-    },
-}
+# --- 近未来サイバーパンク カラーパレット ---
+BG_DARK = "#060913"       # ベース背景（ディープスペース）
+BG_PANEL = "#0D1326"      # パネル背景
+BG_INPUT = "#131C36"      # 入力・リスト背景
+CYAN = "#00F0FF"          # メインアクセント（ネオンシアン）
+CYAN_DIM = "#007A85"      # 非アクティブ枠線
+MAGENTA = "#FF0055"       # 警告・強調アクセント
+GREEN = "#00FF9D"         # 完了・正常ステータス
+TEXT_MAIN = "#E0F7FA"     # メインテキスト
+TEXT_DIM = "#64748B"      # サブテキスト
 
 
-def find_ghostscript_executable() -> str:
-    """OS環境からGhostscriptの実行ファイルを自動検出する"""
-    candidates = ["gswin64c", "gswin32c", "gs"] if os.name == "nt" else ["gs"]
-    for cmd in candidates:
-        path = shutil.which(cmd)
-        if path:
-            return path
-
-    # Windowsの標準インストール先も探索
-    if os.name == "nt":
-        program_files = [
-            os.environ.get("ProgramFiles", r"C:\Program Files"),
-            os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)"),
-        ]
-        for base in program_files:
-            gs_root = Path(base) / "gs"
-            if gs_root.exists():
-                for exe in sorted(gs_root.glob("**/bin/gswin*c.exe"), reverse=True):
-                    return str(exe)
-    return ""
-
-
-def format_size(size_bytes: int) -> str:
-    """バイト数を読みやすい単位に整形する"""
-    if size_bytes < 1024:
-        return f"{size_bytes} B"
-    elif size_bytes < 1024 * 1024:
-        return f"{size_bytes / 1024:.1f} KB"
-    else:
-        return f"{size_bytes / (1024 * 1024):.2f} MB"
-
-
-class PDFCompressorApp:
+class CyberGhostApp:
     def __init__(self, root: tk.Tk):
         self.root = root
-        self.root.title("PDF 高圧縮ツール (Ghostscript GUI)")
-        self.root.geometry("980x680")
-        self.root.minsize(900, 620)
+        self.root.title("GHOST-ENGINE // v2.6 NEURAL PDF PROCESSOR")
+        self.root.geometry("760x620")
+        self.root.configure(bg=BG_DARK)
+        self.root.resizable(False, False)
 
-        # 配色テーマ（ダークスレート＆アクセントブルー）
-        self.bg_main = "#1e222a"
-        self.bg_card = "#282c34"
-        self.bg_input = "#323842"
-        self.fg_text = "#e6edf3"
-        self.fg_muted = "#9da5b4"
-        self.accent = "#3b82f6"
-        self.accent_hover = "#2563eb"
-        self.success = "#22c55e"
-        self.border_color = "#3e4451"
+        self.selected_files = []
+        self.mode_var = tk.StringVar(value="compress")
+        self.preset_var = tk.StringVar(value="ebook")
+        self.dpi_var = tk.IntVar(value=150)
+        self.img_fmt_var = tk.StringVar(value="png")
+        self.is_processing = False
+        self.scan_pos = 0
 
-        self.root.configure(bg=self.bg_main)
-        self.file_items = []  # {"path": Path, "orig_size": int}
-        self.is_running = False
-
-        self._setup_styles()
-        self._init_variables()
         self._build_ui()
-
-    def _setup_styles(self):
-        style = ttk.Style()
-        style.theme_use("clam")
-
-        style.configure("TFrame", background=self.bg_main)
-        style.configure("Card.TFrame", background=self.bg_card, relief="flat")
-        style.configure(
-            "TLabel",
-            background=self.bg_card,
-            foreground=self.fg_text,
-            font=("Meiryo UI", 9),
-        )
-        style.configure(
-            "Header.TLabel",
-            background=self.bg_main,
-            foreground=self.fg_text,
-            font=("Meiryo UI", 14, "bold"),
-        )
-        style.configure(
-            "SubHeader.TLabel",
-            background=self.bg_main,
-            foreground=self.fg_muted,
-            font=("Meiryo UI", 9),
-        )
-        style.configure(
-            "CardTitle.TLabel",
-            background=self.bg_card,
-            foreground="#60a5fa",
-            font=("Meiryo UI", 10, "bold"),
-        )
-        style.configure(
-            "Muted.TLabel",
-            background=self.bg_card,
-            foreground=self.fg_muted,
-            font=("Meiryo UI", 8),
-        )
-        style.configure(
-            "TCheckbutton",
-            background=self.bg_card,
-            foreground=self.fg_text,
-            font=("Meiryo UI", 9),
-        )
-        style.map(
-            "TCheckbutton",
-            background=[("active", self.bg_card)],
-            foreground=[("active", self.fg_text)],
-        )
-        style.configure(
-            "Accent.TButton",
-            background=self.accent,
-            foreground="#ffffff",
-            font=("Meiryo UI", 10, "bold"),
-            padding=(12, 8),
-            borderwidth=0,
-        )
-        style.map(
-            "Accent.TButton",
-            background=[("active", self.accent_hover), ("disabled", "#4b5563")],
-        )
-        style.configure(
-            "Secondary.TButton",
-            background=self.bg_input,
-            foreground=self.fg_text,
-            font=("Meiryo UI", 9),
-            padding=(10, 5),
-            borderwidth=0,
-        )
-        style.map(
-            "Secondary.TButton",
-            background=[("active", "#3f4654")],
-        )
-        style.configure(
-            "Treeview",
-            background=self.bg_input,
-            foreground=self.fg_text,
-            fieldbackground=self.bg_input,
-            rowheight=26,
-            font=("Meiryo UI", 9),
-            borderwidth=0,
-        )
-        style.configure(
-            "Treeview.Heading",
-            background="#21252b",
-            foreground=self.fg_text,
-            font=("Meiryo UI", 9, "bold"),
-            relief="flat",
-        )
-        style.map("Treeview", background=[("selected", self.accent)])
-
-    def _init_variables(self):
-        self.gs_path_var = tk.StringVar(value=find_ghostscript_executable())
-        self.output_dir_var = tk.StringVar(value="")
-        self.suffix_var = tk.StringVar(value="_compressed")
-
-        self.preset_var = tk.StringVar(value="/ebook (バランス・標準: 150dpi)")
-        self.color_dpi_var = tk.IntVar(value=150)
-        self.gray_dpi_var = tk.IntVar(value=150)
-        self.mono_dpi_var = tk.IntVar(value=300)
-        self.jpeg_q_var = tk.IntVar(value=65)
-        self.downsample_type_var = tk.StringVar(value="Bicubic")
-        self.codec_var = tk.StringVar(value="自動 (AutoFilter)")
-        self.compat_level_var = tk.StringVar(value="1.4")
-
-        self.grayscale_var = tk.BooleanVar(value=False)
-        self.subset_fonts_var = tk.BooleanVar(value=True)
-        self.dedup_images_var = tk.BooleanVar(value=True)
-        self.strip_metadata_var = tk.BooleanVar(value=True)
-
-        self.status_var = tk.StringVar(value="待機中：圧縮するPDFファイルを追加してください")
+        self._animate_hud()
 
     def _build_ui(self):
-        # トップヘッダー
-        header = ttk.Frame(self.root, padding=(16, 12, 16, 6))
-        header.pack(fill="x")
-        ttk.Label(header, text="PDF 高圧縮ツール (Ghostscript)", style="Header.TLabel").pack(
-            side="left"
-        )
-        ttk.Label(
+        # --- ヘッダー HUD ---
+        header = tk.Frame(self.root, bg=BG_DARK)
+        header.pack(fill="x", padx=20, pady=(15, 5))
+
+        tk.Label(
             header,
-            text="画像ダウンサンプリング・再圧縮・フォント最適化・ストリーム再構築",
-            style="SubHeader.TLabel",
-        ).pack(side="left", padx=(14, 0), pady=(4, 0))
-
-        # メイン2カラムコンテナ
-        main_pane = ttk.Frame(self.root, padding=(16, 6, 16, 12))
-        main_pane.pack(fill="both", expand=True)
-        main_pane.columnconfigure(0, weight=3)
-        main_pane.columnconfigure(1, weight=2)
-        main_pane.rowconfigure(0, weight=1)
-
-        # 左カラム：ファイルリスト＆出力先＆実行
-        left_col = ttk.Frame(main_pane)
-        left_col.grid(row=0, column=0, sticky="nsew", padx=(0, 8))
-        left_col.rowconfigure(1, weight=1)
-        left_col.columnconfigure(0, weight=1)
-
-        self._build_gs_and_output_card(left_col)
-        self._build_file_list_card(left_col)
-        self._build_action_footer(left_col)
-
-        # 右カラム：圧縮パラメータ設定
-        right_col = ttk.Frame(main_pane)
-        right_col.grid(row=0, column=1, sticky="nsew", padx=(8, 0))
-        right_col.rowconfigure(0, weight=1)
-        right_col.columnconfigure(0, weight=1)
-
-        self._build_params_card(right_col)
-
-    def _build_gs_and_output_card(self, parent):
-        card = ttk.Frame(parent, style="Card.TFrame", padding=12)
-        card.grid(row=0, column=0, sticky="ew", pady=(0, 10))
-        card.columnconfigure(1, weight=1)
-
-        ttk.Label(card, text="1. 環境・出力設定", style="CardTitle.TLabel").grid(
-            row=0, column=0, columnspan=3, sticky="w", pady=(0, 8)
-        )
-
-        # Ghostscriptパス
-        ttk.Label(card, text="Ghostscript:").grid(row=1, column=0, sticky="w", pady=3)
-        gs_entry = tk.Entry(
-            card,
-            textvariable=self.gs_path_var,
-            bg=self.bg_input,
-            fg=self.fg_text,
-            insertbackground=self.fg_text,
-            relief="flat",
-            font=("Meiryo UI", 9),
-        )
-        gs_entry.grid(row=1, column=1, sticky="ew", padx=6, pady=3, ipady=4)
-        ttk.Button(
-            card, text="参照", style="Secondary.TButton", command=self._browse_gs
-        ).grid(row=1, column=2, pady=3)
-
-        # 出力フォルダ
-        ttk.Label(card, text="出力先フォルダ:").grid(row=2, column=0, sticky="w", pady=3)
-        out_entry = tk.Entry(
-            card,
-            textvariable=self.output_dir_var,
-            bg=self.bg_input,
-            fg=self.fg_text,
-            insertbackground=self.fg_text,
-            relief="flat",
-            font=("Meiryo UI", 9),
-        )
-        out_entry.grid(row=2, column=1, sticky="ew", padx=6, pady=3, ipady=4)
-        ttk.Button(
-            card, text="選択", style="Secondary.TButton", command=self._browse_output_dir
-        ).grid(row=2, column=2, pady=3)
-
-        ttk.Label(
-            card,
-            text="※空欄の場合は元ファイルと同じフォルダに出力します",
-            style="Muted.TLabel",
-        ).grid(row=3, column=1, sticky="w", padx=6)
-
-        # ファイル名サフィックス
-        ttk.Label(card, text="出力接尾辞:").grid(row=4, column=0, sticky="w", pady=(6, 2))
-        suffix_frame = ttk.Frame(card, style="Card.TFrame")
-        suffix_frame.grid(row=4, column=1, columnspan=2, sticky="w", padx=6, pady=(6, 2))
-        tk.Entry(
-            suffix_frame,
-            textvariable=self.suffix_var,
-            width=18,
-            bg=self.bg_input,
-            fg=self.fg_text,
-            insertbackground=self.fg_text,
-            relief="flat",
-            font=("Meiryo UI", 9),
-        ).pack(side="left", ipady=3)
-        ttk.Label(
-            suffix_frame,
-            text="  例: sample.pdf → sample_compressed.pdf",
-            style="Muted.TLabel",
+            text="◈ GHOST-ENGINE // PDF CORE",
+            font=("Consolas", 16, "bold"),
+            fg=CYAN,
+            bg=BG_DARK,
         ).pack(side="left")
 
-    def _build_file_list_card(self, parent):
-        card = ttk.Frame(parent, style="Card.TFrame", padding=12)
-        card.grid(row=1, column=0, sticky="nsew", pady=(0, 10))
-        card.rowconfigure(2, weight=1)
-        card.columnconfigure(0, weight=1)
-
-        top_bar = ttk.Frame(card, style="Card.TFrame")
-        top_bar.grid(row=0, column=0, sticky="ew", pady=(0, 8))
-        ttk.Label(top_bar, text="2. 対象PDFファイル一覧", style="CardTitle.TLabel").pack(
-            side="left"
+        self.status_badge = tk.Label(
+            header,
+            text="[ SYSTEM ONLINE ]",
+            font=("Consolas", 10, "bold"),
+            fg=GREEN,
+            bg=BG_DARK,
         )
+        self.status_badge.pack(side="right")
 
-        btn_box = ttk.Frame(top_bar, style="Card.TFrame")
-        btn_box.pack(side="right")
-        ttk.Button(
-            btn_box, text="＋ PDFを追加", style="Secondary.TButton", command=self._add_files
-        ).pack(side="left", padx=(0, 6))
-        ttk.Button(
-            btn_box, text="選択削除", style="Secondary.TButton", command=self._remove_selected
-        ).pack(side="left", padx=(0, 6))
-        ttk.Button(
-            btn_box, text="クリア", style="Secondary.TButton", command=self._clear_files
-        ).pack(side="left")
-
-        # Treeview（ファイル名・元サイズ・圧縮後・削減率・状態）
-        columns = ("filename", "orig", "comp", "ratio", "status")
-        self.tree = ttk.Treeview(card, columns=columns, show="headings", selectmode="extended")
-        self.tree.heading("filename", text="ファイル名")
-        self.tree.heading("orig", text="元サイズ")
-        self.tree.heading("comp", text="圧縮後")
-        self.tree.heading("ratio", text="削減率")
-        self.tree.heading("status", text="状態")
-
-        self.tree.column("filename", width=210, anchor="w")
-        self.tree.column("orig", width=80, anchor="e")
-        self.tree.column("comp", width=80, anchor="e")
-        self.tree.column("ratio", width=70, anchor="e")
-        self.tree.column("status", width=85, anchor="center")
-
-        scrollbar = ttk.Scrollbar(card, orient="vertical", command=self.tree.yview)
-        self.tree.configure(yscrollcommand=scrollbar.set)
-
-        self.tree.grid(row=2, column=0, sticky="nsew")
-        scrollbar.grid(row=2, column=1, sticky="ns")
-
-    def _build_action_footer(self, parent):
-        card = ttk.Frame(parent, style="Card.TFrame", padding=12)
-        card.grid(row=2, column=0, sticky="ew")
-        card.columnconfigure(0, weight=1)
-
-        self.progress = ttk.Progressbar(card, mode="determinate")
-        self.progress.grid(row=0, column=0, sticky="ew", pady=(0, 8))
-
-        bottom = ttk.Frame(card, style="Card.TFrame")
-        bottom.grid(row=1, column=0, sticky="ew")
-
-        ttk.Label(bottom, textvariable=self.status_var, style="Muted.TLabel").pack(
-            side="left", fill="x", expand=True
+        # --- スキャンライン アニメーションバー ---
+        self.hud_canvas = tk.Canvas(
+            self.root, width=720, height=6, bg=BG_PANEL, highlightthickness=0
         )
-        self.run_btn = ttk.Button(
-            bottom,
-            text="圧縮を実行する",
-            style="Accent.TButton",
-            command=self._start_compression,
+        self.hud_canvas.pack(padx=20, pady=(0, 12))
+        self.scan_bar = self.hud_canvas.create_rectangle(0, 0, 120, 6, fill=CYAN, width=0)
+
+        # --- 1. ファイル選択モジュール ---
+        file_frame = self._create_hud_panel("01 // TARGET FILES")
+        file_frame.pack(fill="x", padx=20, pady=6)
+
+        btn_row = tk.Frame(file_frame, bg=BG_PANEL)
+        btn_row.pack(fill="x", padx=12, pady=(8, 4))
+
+        self._cyber_button(btn_row, "+ ADD FILES", self._add_files, CYAN).pack(side="left", padx=(0, 8))
+        self._cyber_button(btn_row, "× CLEAR", self._clear_files, MAGENTA).pack(side="left")
+
+        self.file_count_lbl = tk.Label(
+            btn_row,
+            text="0 FILE(S) LOADED",
+            font=("Consolas", 9),
+            fg=TEXT_DIM,
+            bg=BG_PANEL,
         )
-        self.run_btn.pack(side="right")
+        self.file_count_lbl.pack(side="right")
 
-    def _build_params_card(self, parent):
-        card = ttk.Frame(parent, style="Card.TFrame", padding=14)
-        card.grid(row=0, column=0, sticky="nsew")
-        card.columnconfigure(1, weight=1)
-
-        ttk.Label(card, text="3. 圧縮パラメータ調整", style="CardTitle.TLabel").grid(
-            row=0, column=0, columnspan=2, sticky="w", pady=(0, 10)
+        self.file_listbox = tk.Listbox(
+            file_frame,
+            height=4,
+            bg=BG_INPUT,
+            fg=TEXT_MAIN,
+            selectbackground=CYAN_DIM,
+            selectforeground="#FFFFFF",
+            font=("Consolas", 9),
+            bd=0,
+            highlightthickness=1,
+            highlightbackground=CYAN_DIM,
         )
+        self.file_listbox.pack(fill="x", padx=12, pady=(4, 10))
 
-        # プリセット選択
-        ttk.Label(card, text="基本プリセット:").grid(row=1, column=0, sticky="w", pady=4)
-        preset_cb = ttk.Combobox(
-            card,
-            textvariable=self.preset_var,
-            values=list(PRESET_CONFIGS.keys()),
-            state="readonly",
-            font=("Meiryo UI", 9),
-        )
-        preset_cb.grid(row=1, column=1, sticky="ew", pady=4)
-        preset_cb.bind("<<ComboboxSelected>>", self._on_preset_changed)
+        # --- 2. 処理モード選択モジュール ---
+        mode_frame = self._create_hud_panel("02 // OPERATION MODE (GS PRESET EMULATION)")
+        mode_frame.pack(fill="x", padx=20, pady=6)
 
-        ttk.Separator(card, orient="horizontal").grid(
-            row=2, column=0, columnspan=2, sticky="ew", pady=10
-        )
+        modes_grid = tk.Frame(mode_frame, bg=BG_PANEL)
+        modes_grid.pack(fill="x", padx=12, pady=8)
 
-        # スライダー生成ヘルパー
-        def add_slider_row(row_idx: int, label: str, var: tk.IntVar, frm: int, to: int, unit: str):
-            ttk.Label(card, text=label).grid(row=row_idx, column=0, sticky="w", pady=4)
-            box = ttk.Frame(card, style="Card.TFrame")
-            box.grid(row=row_idx, column=1, sticky="ew", pady=4)
-            box.columnconfigure(0, weight=1)
-
-            val_lbl = ttk.Label(box, text=f"{var.get()} {unit}", width=8, anchor="e")
-            val_lbl.grid(row=0, column=1, padx=(6, 0))
-
-            def on_slide(v):
-                int_val = int(float(v))
-                var.set(int_val)
-                val_lbl.config(text=f"{int_val} {unit}")
-
-            scale = tk.Scale(
-                box,
-                from_=frm,
-                to=to,
-                orient="horizontal",
-                variable=var,
-                command=on_slide,
-                showvalue=False,
-                bg=self.bg_card,
-                fg=self.fg_text,
-                troughcolor=self.bg_input,
-                highlightthickness=0,
-                activebackground=self.accent,
+        modes = [
+            ("COMPRESS (PDF軽量化)", "compress"),
+            ("RASTERIZE (画像書き出し)", "image"),
+            ("MERGE (複数PDF結合)", "merge"),
+            ("CONVERT (PS/XPS→PDF)", "convert"),
+        ]
+        for idx, (label, val) in enumerate(modes):
+            rb = tk.Radiobutton(
+                modes_grid,
+                text=label,
+                variable=self.mode_var,
+                value=val,
+                command=self._update_options_ui,
+                font=("Consolas", 10, "bold"),
+                fg=TEXT_MAIN,
+                bg=BG_PANEL,
+                selectcolor=BG_DARK,
+                activebackground=BG_PANEL,
+                activeforeground=CYAN,
+                indicatoron=True,
             )
-            scale.grid(row=0, column=0, sticky="ew")
-            return val_lbl
+            rb.grid(row=0, column=idx, padx=8, sticky="w")
 
-        self.lbl_color_dpi = add_slider_row(3, "カラー画像解像度:", self.color_dpi_var, 50, 300, "dpi")
-        self.lbl_gray_dpi = add_slider_row(4, "グレー画像解像度:", self.gray_dpi_var, 50, 300, "dpi")
-        self.lbl_mono_dpi = add_slider_row(5, "モノクロ画像解像度:", self.mono_dpi_var, 100, 600, "dpi")
-        self.lbl_jpeg_q = add_slider_row(6, "JPEG画質 (低い=軽量):", self.jpeg_q_var, 10, 100, "%")
+        # 動的オプションエリア
+        self.opt_container = tk.Frame(mode_frame, bg=BG_INPUT, highlightthickness=1, highlightbackground=CYAN_DIM)
+        self.opt_container.pack(fill="x", padx=12, pady=(2, 10))
+        self._update_options_ui()
 
-        # ダウンサンプリング方式
-        ttk.Label(card, text="縮小補間方式:").grid(row=7, column=0, sticky="w", pady=5)
-        ttk.Combobox(
-            card,
-            textvariable=self.downsample_type_var,
-            values=["Bicubic", "Average", "Subsample"],
-            state="readonly",
-            font=("Meiryo UI", 9),
-        ).grid(row=7, column=1, sticky="ew", pady=5)
+        # --- 3. 実行トリガー ---
+        exec_frame = tk.Frame(self.root, bg=BG_DARK)
+        exec_frame.pack(fill="x", padx=20, pady=8)
 
-        # 画像圧縮コーデック
-        ttk.Label(card, text="画像圧縮方式:").grid(row=8, column=0, sticky="w", pady=5)
-        ttk.Combobox(
-            card,
-            textvariable=self.codec_var,
-            values=["自動 (AutoFilter)", "JPEG (高圧縮)", "ZIP可逆 (画質劣化なし)"],
-            state="readonly",
-            font=("Meiryo UI", 9),
-        ).grid(row=8, column=1, sticky="ew", pady=5)
-
-        # PDF互換バージョン
-        ttk.Label(card, text="PDF互換レベル:").grid(row=9, column=0, sticky="w", pady=5)
-        ttk.Combobox(
-            card,
-            textvariable=self.compat_level_var,
-            values=["1.4", "1.5", "1.7"],
-            state="readonly",
-            font=("Meiryo UI", 9),
-        ).grid(row=9, column=1, sticky="ew", pady=5)
-
-        ttk.Separator(card, orient="horizontal").grid(
-            row=10, column=0, columnspan=2, sticky="ew", pady=10
+        self.run_btn = self._cyber_button(
+            exec_frame,
+            "⚡ EXECUTE SEQUENCE",
+            self._start_processing,
+            GREEN,
+            font_size=12,
+            pady=8,
         )
+        self.run_btn.pack(fill="x")
 
-        # 構造・フォント最適化チェックボックス
-        ttk.Label(card, text="構造・データ最適化", style="CardTitle.TLabel").grid(
-            row=11, column=0, columnspan=2, sticky="w", pady=(0, 6)
+        # --- 4. ターミナルログ出力 ---
+        log_frame = self._create_hud_panel("03 // TELEMETRY LOG")
+        log_frame.pack(fill="both", expand=True, padx=20, pady=(6, 16))
+
+        self.log_text = tk.Text(
+            log_frame,
+            height=8,
+            bg="#04060D",
+            fg=GREEN,
+            font=("Consolas", 9),
+            bd=0,
+            padx=10,
+            pady=8,
+            state="disabled",
         )
+        self.log_text.pack(fill="both", expand=True, padx=10, pady=8)
+        self._log("CORE INITIALIZED. READY FOR INPUT.")
 
-        ttk.Checkbutton(
-            card,
-            text="グレースケール変換（カラー資料を白黒化して大幅軽量化）",
-            variable=self.grayscale_var,
-        ).grid(row=12, column=0, columnspan=2, sticky="w", pady=3)
+    def _create_hud_panel(self, title: str) -> tk.Frame:
+        outer = tk.Frame(
+            self.root,
+            bg=BG_PANEL,
+            highlightthickness=1,
+            highlightbackground=CYAN_DIM,
+        )
+        header = tk.Frame(outer, bg=BG_PANEL)
+        header.pack(fill="x", padx=10, pady=(6, 0))
+        tk.Label(
+            header,
+            text=title,
+            font=("Consolas", 9, "bold"),
+            fg=CYAN,
+            bg=BG_PANEL,
+        ).pack(side="left")
+        return outer
 
-        ttk.Checkbutton(
-            card,
-            text="フォントのサブセット化＆圧縮（未使用文字データを削除）",
-            variable=self.subset_fonts_var,
-        ).grid(row=13, column=0, columnspan=2, sticky="w", pady=3)
+    def _cyber_button(self, parent, text, command, accent, font_size=9, pady=4):
+        btn = tk.Button(
+            parent,
+            text=text,
+            command=command,
+            font=("Consolas", font_size, "bold"),
+            fg=accent,
+            bg=BG_INPUT,
+            activeforeground=BG_DARK,
+            activebackground=accent,
+            relief="flat",
+            bd=0,
+            padx=14,
+            pady=pady,
+            cursor="hand2",
+            highlightthickness=1,
+            highlightbackground=accent,
+        )
+        btn.bind("<Enter>", lambda e: btn.configure(bg=accent, fg=BG_DARK))
+        btn.bind("<Leave>", lambda e: btn.configure(bg=BG_INPUT, fg=accent))
+        return btn
 
-        ttk.Checkbutton(
-            card,
-            text="重複画像・共通オブジェクトの統合（ロゴや背景の重複を排除）",
-            variable=self.dedup_images_var,
-        ).grid(row=14, column=0, columnspan=2, sticky="w", pady=3)
+    def _update_options_ui(self):
+        for w in self.opt_container.winfo_children():
+            w.destroy()
 
-        ttk.Checkbutton(
-            card,
-            text="不要なメタデータ・しおり・注釈の除去（構造軽量化）",
-            variable=self.strip_metadata_var,
-        ).grid(row=15, column=0, columnspan=2, sticky="w", pady=3)
+        mode = self.mode_var.get()
+        inner = tk.Frame(self.opt_container, bg=BG_INPUT)
+        inner.pack(fill="x", padx=10, pady=8)
 
-    def _on_preset_changed(self, _event=None):
-        cfg = PRESET_CONFIGS.get(self.preset_var.get())
-        if not cfg:
-            return
-        self.color_dpi_var.set(cfg["color_dpi"])
-        self.gray_dpi_var.set(cfg["gray_dpi"])
-        self.mono_dpi_var.set(cfg["mono_dpi"])
-        self.jpeg_q_var.set(cfg["jpeg_q"])
-        self.downsample_type_var.set(cfg["downsample_type"])
-        self.codec_var.set(cfg["codec"])
+        if mode == "compress":
+            tk.Label(inner, text="COMPRESSION LEVEL:", font=("Consolas", 9, "bold"), fg=CYAN, bg=BG_INPUT).pack(side="left", padx=(0, 10))
+            presets = [
+                ("SCREEN (超軽量・72dpi)", "screen"),
+                ("EBOOK (標準・150dpi)", "ebook"),
+                ("PRINTER (高画質・300dpi)", "printer"),
+            ]
+            for label, val in presets:
+                tk.Radiobutton(
+                    inner,
+                    text=label,
+                    variable=self.preset_var,
+                    value=val,
+                    font=("Consolas", 9),
+                    fg=TEXT_MAIN,
+                    bg=BG_INPUT,
+                    selectcolor=BG_DARK,
+                    activebackground=BG_INPUT,
+                    activeforeground=CYAN,
+                ).pack(side="left", padx=8)
 
-        self.lbl_color_dpi.config(text=f"{cfg['color_dpi']} dpi")
-        self.lbl_gray_dpi.config(text=f"{cfg['gray_dpi']} dpi")
-        self.lbl_mono_dpi.config(text=f"{cfg['mono_dpi']} dpi")
-        self.lbl_jpeg_q.config(text=f"{cfg['jpeg_q']} %")
+        elif mode == "image":
+            tk.Label(inner, text="FORMAT:", font=("Consolas", 9, "bold"), fg=CYAN, bg=BG_INPUT).pack(side="left", padx=(0, 6))
+            for fmt in ("png", "jpg"):
+                tk.Radiobutton(
+                    inner,
+                    text=fmt.upper(),
+                    variable=self.img_fmt_var,
+                    value=fmt,
+                    font=("Consolas", 9),
+                    fg=TEXT_MAIN,
+                    bg=BG_INPUT,
+                    selectcolor=BG_DARK,
+                    activebackground=BG_INPUT,
+                ).pack(side="left", padx=4)
 
-    def _browse_gs(self):
-        path = filedialog.askopenfilename(title="Ghostscript実行ファイルを選択")
-        if path:
-            self.gs_path_var.set(path)
+            tk.Label(inner, text="  DPI:", font=("Consolas", 9, "bold"), fg=CYAN, bg=BG_INPUT).pack(side="left", padx=(12, 4))
+            tk.Scale(
+                inner,
+                from_=72,
+                to=300,
+                orient="horizontal",
+                variable=self.dpi_var,
+                bg=BG_INPUT,
+                fg=TEXT_MAIN,
+                troughcolor=BG_DARK,
+                highlightthickness=0,
+                length=180,
+            ).pack(side="left")
 
-    def _browse_output_dir(self):
-        folder = filedialog.askdirectory(title="出力先フォルダを選択")
-        if folder:
-            self.output_dir_var.set(folder)
+        elif mode == "merge":
+            tk.Label(
+                inner,
+                text="▸ リストの上から順に1つのPDFへ高速結合します。",
+                font=("Consolas", 9),
+                fg=TEXT_MAIN,
+                bg=BG_INPUT,
+            ).pack(side="left")
+
+        elif mode == "convert":
+            tk.Label(
+                inner,
+                text="▸ PostScript(.ps) / XPS(.xps) / EPUB 等をPDFへ変換します。",
+                font=("Consolas", 9),
+                fg=TEXT_MAIN,
+                bg=BG_INPUT,
+            ).pack(side="left")
 
     def _add_files(self):
         paths = filedialog.askopenfilenames(
-            title="圧縮するPDFを選択",
-            filetypes=[("PDFファイル", "*.pdf"), ("すべてのファイル", "*.*")],
+            title="Select Target Files",
+            filetypes=[
+                ("Supported Documents", "*.pdf *.ps *.eps *.xps *.epub"),
+                ("PDF Files", "*.pdf"),
+                ("All Files", "*.*"),
+            ],
         )
-        existing_paths = {item["path"] for item in self.file_items}
-        added_count = 0
         for p in paths:
-            path_obj = Path(p)
-            if path_obj not in existing_paths and path_obj.is_file():
-                orig_size = path_obj.stat().st_size
-                iid = self.tree.insert(
-                    "",
-                    "end",
-                    values=(path_obj.name, format_size(orig_size), "-", "-", "待機中"),
-                )
-                self.file_items.append(
-                    {"iid": iid, "path": path_obj, "orig_size": orig_size}
-                )
-                added_count += 1
-        if added_count:
-            self.status_var.set(f"{len(self.file_items)} 件のPDFが登録されています")
-
-    def _remove_selected(self):
-        if self.is_running:
-            return
-        selected = set(self.tree.selection())
-        if not selected:
-            return
-        for iid in selected:
-            self.tree.delete(iid)
-        self.file_items = [item for item in self.file_items if item["iid"] not in selected]
-        self.status_var.set(f"残り {len(self.file_items)} 件のPDF")
+            if p not in self.selected_files:
+                self.selected_files.append(p)
+                self.file_listbox.insert("end", f" ▸ {os.path.basename(p)}  ({self._fmt_size(os.path.getsize(p))})")
+        self.file_count_lbl.configure(text=f"{len(self.selected_files)} FILE(S) LOADED")
 
     def _clear_files(self):
-        if self.is_running:
+        self.selected_files.clear()
+        self.file_listbox.delete(0, "end")
+        self.file_count_lbl.configure(text="0 FILE(S) LOADED")
+        self._log("TARGET QUEUE CLEARED.")
+
+    def _log(self, msg: str):
+        self.log_text.configure(state="normal")
+        self.log_text.insert("end", f"> {msg}\n")
+        self.log_text.see("end")
+        self.log_text.configure(state="disabled")
+
+    def _animate_hud(self):
+        speed = 14 if self.is_processing else 4
+        color = GREEN if self.is_processing else CYAN
+        self.hud_canvas.itemconfigure(self.scan_bar, fill=color)
+        self.scan_pos = (self.scan_pos + speed) % 840
+        self.hud_canvas.coords(self.scan_bar, self.scan_pos - 120, 0, self.scan_pos, 6)
+        self.root.after(30, self._animate_hud)
+
+    def _start_processing(self):
+        if self.is_processing:
             return
-        for item in self.file_items:
-            self.tree.delete(item["iid"])
-        self.file_items.clear()
-        self.progress["value"] = 0
-        self.status_var.set("リストをクリアしました")
-
-    def _build_gs_command(self, input_path: Path, output_path: Path) -> list[str]:
-        gs_exe = self.gs_path_var.get().strip()
-        preset_cfg = PRESET_CONFIGS.get(self.preset_var.get(), {})
-        pdfsettings = preset_cfg.get("pdfsettings", "/ebook")
-
-        ds_type = f"/{self.downsample_type_var.get()}"
-        # モノクロ画像はGhostscript仕様上Bicubic非対応のためSubsampleへフォールバック
-        mono_ds_type = "/Average" if ds_type == "/Average" else "/Subsample"
-
-        cmd = [
-            gs_exe,
-            "-sDEVICE=pdfwrite",
-            f"-dCompatibilityLevel={self.compat_level_var.get()}",
-            f"-dPDFSETTINGS={pdfsettings}",
-            "-dNOPAUSE",
-            "-dQUIET",
-            "-dBATCH",
-            # 解像度・ダウンサンプリング上書き
-            "-dDownsampleColorImages=true",
-            f"-dColorImageDownsampleType={ds_type}",
-            f"-dColorImageResolution={self.color_dpi_var.get()}",
-            "-dDownsampleGrayImages=true",
-            f"-dGrayImageDownsampleType={ds_type}",
-            f"-dGrayImageResolution={self.gray_dpi_var.get()}",
-            "-dDownsampleMonoImages=true",
-            f"-dMonoImageDownsampleType={mono_ds_type}",
-            f"-dMonoImageResolution={self.mono_dpi_var.get()}",
-            # JPEG品質
-            f"-dJPEGQ={self.jpeg_q_var.get()}",
-        ]
-
-        # 圧縮コーデック指定
-        codec = self.codec_var.get()
-        if codec == "JPEG (高圧縮)":
-            cmd.extend([
-                "-dAutoFilterColorImages=false",
-                "-sColorImageFilter=/DCTEncode",
-                "-dAutoFilterGrayImages=false",
-                "-sGrayImageFilter=/DCTEncode",
-            ])
-        elif codec == "ZIP可逆 (画質劣化なし)":
-            cmd.extend([
-                "-dAutoFilterColorImages=false",
-                "-sColorImageFilter=/FlateEncode",
-                "-dAutoFilterGrayImages=false",
-                "-sGrayImageFilter=/FlateEncode",
-            ])
-        else:
-            cmd.extend([
-                "-dAutoFilterColorImages=true",
-                "-dAutoFilterGrayImages=true",
-            ])
-
-        # グレースケール変換
-        if self.grayscale_var.get():
-            cmd.extend([
-                "-sColorConversionStrategy=Gray",
-                "-dProcessColorModel=/DeviceGray",
-            ])
-
-        # フォント最適化
-        if self.subset_fonts_var.get():
-            cmd.extend(["-dSubsetFonts=true", "-dCompressFonts=true"])
-        else:
-            cmd.extend(["-dSubsetFonts=false"])
-
-        # 重複画像統合
-        cmd.append(
-            f"-dDetectDuplicateImages={'true' if self.dedup_images_var.get() else 'false'}"
-        )
-
-        # メタデータ・しおり・注釈の除去
-        if self.strip_metadata_var.get():
-            cmd.extend([
-                "-dDoThumbnails=false",
-                "-dCreateJobTicket=false",
-                "-dPreserveEPSInfo=false",
-                "-dPreserveOPIComments=false",
-                "-dPreserveOverprintSettings=false",
-                "-dUCRandBGInfo=/Remove",
-            ])
-
-        cmd.extend([f"-sOutputFile={str(output_path)}", str(input_path)])
-        return cmd
-
-    def _start_compression(self):
-        if self.is_running:
-            return
-        gs_exe = self.gs_path_var.get().strip()
-        if not gs_exe or not (Path(gs_exe).exists() or shutil.which(gs_exe)):
-            messagebox.showerror(
-                "Ghostscript未検出",
-                "Ghostscriptの実行ファイルが見つかりません。\nインストール後に「参照」ボタンからパスを指定してください。",
-            )
+        if not self.selected_files:
+            messagebox.showwarning("NO TARGET", "処理するファイルを追加してください。")
             return
 
-        if not self.file_items:
-            messagebox.showwarning("ファイル未選択", "圧縮するPDFファイルを追加してください。")
+        out_dir = filedialog.askdirectory(title="出力先フォルダを選択")
+        if not out_dir:
             return
 
-        self.is_running = True
-        self.run_btn.config(state="disabled")
-        self.progress["maximum"] = len(self.file_items)
-        self.progress["value"] = 0
+        self.is_processing = True
+        self.status_badge.configure(text="[ PROCESSING... ]", fg=MAGENTA)
+        threading.Thread(target=self._run_worker, args=(out_dir,), daemon=True).start()
 
-        threading.Thread(target=self._worker, daemon=True).start()
+    def _run_worker(self, out_dir: str):
+        mode = self.mode_var.get()
+        try:
+            if mode == "compress":
+                self._task_compress(out_dir)
+            elif mode == "image":
+                self._task_rasterize(out_dir)
+            elif mode == "merge":
+                self._task_merge(out_dir)
+            elif mode == "convert":
+                self._task_convert(out_dir)
+            self._log("SEQUENCE COMPLETE. ALL TASKS FINISHED.")
+        except Exception as e:
+            self._log(f"[ERROR] {e}")
+        finally:
+            self.is_processing = False
+            self.root.after(0, lambda: self.status_badge.configure(text="[ SYSTEM ONLINE ]", fg=GREEN))
 
-    def _worker(self):
-        out_dir_str = self.output_dir_var.get().strip()
-        suffix = self.suffix_var.get()
+    def _task_compress(self, out_dir: str):
+        # GhostScriptの -dPDFSETTINGS 相当のパラメータマッピング
+        preset_map = {
+            "screen": (96, 72, 50),    # (閾値DPI, 変換後DPI, JPEG品質)
+            "ebook": (180, 150, 75),
+            "printer": (350, 300, 90),
+        }
+        thresh, target_dpi, quality = preset_map[self.preset_var.get()]
 
-        # Windowsでコンソールウィンドウが一瞬開くのを防止
-        startupinfo = None
-        if os.name == "nt":
-            startupinfo = subprocess.STARTUPINFO()
-            startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+        for path in self.selected_files:
+            base = os.path.splitext(os.path.basename(path))[0]
+            out_path = os.path.join(out_dir, f"{base}_optimized.pdf")
+            orig_size = os.path.getsize(path)
 
-        total_orig = 0
-        total_comp = 0
-        success_count = 0
+            doc = fitz.open(path)
+            if hasattr(doc, "rewrite_images"):
+                doc.rewrite_images(
+                    dpi_threshold=thresh,
+                    dpi_target=target_dpi,
+                    quality=quality,
+                )
+            doc.save(out_path, garbage=4, deflate=True, clean=True)
+            doc.close()
 
-        for idx, item in enumerate(self.file_items, start=1):
-            in_path: Path = item["path"]
-            orig_size: int = item["orig_size"]
-            iid: str = item["iid"]
-
-            self.root.after(
-                0,
-                lambda i=iid, name=in_path.name, n=idx: (
-                    self.tree.set(i, "status", "処理中..."),
-                    self.status_var.set(f"処理中 ({n}/{len(self.file_items)}): {name}"),
-                ),
+            new_size = os.path.getsize(out_path)
+            ratio = (1 - new_size / orig_size) * 100 if orig_size > 0 else 0
+            self._log(
+                f"COMPRESSED: {os.path.basename(out_path)} | "
+                f"{self._fmt_size(orig_size)} -> {self._fmt_size(new_size)} ({ratio:.1f}% SAVED)"
             )
 
-            target_dir = Path(out_dir_str) if out_dir_str else in_path.parent
-            target_dir.mkdir(parents=True, exist_ok=True)
-            out_path = target_dir / f"{in_path.stem}{suffix}.pdf"
+    def _task_rasterize(self, out_dir: str):
+        dpi = self.dpi_var.get()
+        fmt = self.img_fmt_var.get()
+        for path in self.selected_files:
+            base = os.path.splitext(os.path.basename(path))[0]
+            doc = fitz.open(path)
+            for i, page in enumerate(doc):
+                pix = page.get_pixmap(dpi=dpi)
+                out_img = os.path.join(out_dir, f"{base}_p{i+1:03d}.{fmt}")
+                pix.save(out_img)
+            self._log(f"RASTERIZED: {os.path.basename(path)} -> {len(doc)} {fmt.upper()} page(s) @ {dpi}DPI")
+            doc.close()
 
-            cmd = self._build_gs_command(in_path, out_path)
+    def _task_merge(self, out_dir: str):
+        if len(self.selected_files) < 2:
+            self._log("[WARN] 結合には2つ以上のPDFが必要です。")
+            return
+        merged = fitz.open()
+        for path in self.selected_files:
+            with fitz.open(path) as src:
+                merged.insert_pdf(src)
+        out_path = os.path.join(out_dir, "merged_output.pdf")
+        merged.save(out_path, garbage=3, deflate=True)
+        merged.close()
+        self._log(f"MERGED: {len(self.selected_files)} files -> {out_path}")
 
-            try:
-                res = subprocess.run(
-                    cmd,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                    text=True,
-                    startupinfo=startupinfo,
-                    check=False,
-                )
-                if res.returncode == 0 and out_path.exists():
-                    comp_size = out_path.stat().st_size
-                    ratio = (1.0 - (comp_size / orig_size)) * 100 if orig_size > 0 else 0.0
-                    ratio_str = f"{ratio:+.1f}%" if ratio < 0 else f"-{ratio:.1f}%"
+    def _task_convert(self, out_dir: str):
+        for path in self.selected_files:
+            base = os.path.splitext(os.path.basename(path))[0]
+            out_path = os.path.join(out_dir, f"{base}_converted.pdf")
+            with fitz.open(path) as src:
+                pdf_bytes = src.convert_to_pdf()
+            with fitz.open("pdf", pdf_bytes) as out_doc:
+                out_doc.save(out_path, garbage=3, deflate=True)
+            self._log(f"CONVERTED: {os.path.basename(path)} -> {os.path.basename(out_path)}")
 
-                    total_orig += orig_size
-                    total_comp += comp_size
-                    success_count += 1
-
-                    self.root.after(
-                        0,
-                        lambda i=iid, cs=format_size(comp_size), rs=ratio_str: (
-                            self.tree.set(i, "comp", cs),
-                            self.tree.set(i, "ratio", rs),
-                            self.tree.set(i, "status", "完了"),
-                        ),
-                    )
-                else:
-                    self.root.after(
-                        0, lambda i=iid: self.tree.set(i, "status", "エラー")
-                    )
-            except Exception:
-                self.root.after(
-                    0, lambda i=iid: self.tree.set(i, "status", "例外エラー")
-                )
-
-            self.root.after(0, lambda v=idx: self.progress.configure(value=v))
-
-        overall_ratio = (
-            (1.0 - (total_comp / total_orig)) * 100 if total_orig > 0 else 0.0
-        )
-        summary = (
-            f"完了: {success_count}/{len(self.file_items)}件成功 | "
-            f"合計 {format_size(total_orig)} → {format_size(total_comp)} "
-            f"(削減率 {overall_ratio:.1f}%)"
-        )
-
-        def finish():
-            self.is_running = False
-            self.run_btn.config(state="normal")
-            self.status_var.set(summary)
-            messagebox.showinfo("圧縮完了", summary)
-
-        self.root.after(0, finish)
+    @staticmethod
+    def _fmt_size(size_bytes: int) -> str:
+        for unit in ("B", "KB", "MB", "GB"):
+            if size_bytes < 1024:
+                return f"{size_bytes:.1f}{unit}"
+            size_bytes /= 1024
+        return f"{size_bytes:.1f}TB"
 
 
 if __name__ == "__main__":
     root = tk.Tk()
-    app = PDFCompressorApp(root)
+    app = CyberGhostApp(root)
     root.mainloop()
