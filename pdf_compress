@@ -1,21 +1,30 @@
 import os
 import re
 import struct
+import sys
 import tempfile
 import threading
 import time
 import tkinter as tk
 import webbrowser
 import zlib
+from pathlib import Path
 from tkinter import filedialog, messagebox
+from urllib.parse import unquote
+from urllib.request import url2pathname
 import customtkinter as ctk
 import fitz  # PyMuPDF
 
 
 # ==============================================================================
-# WebマニュアルURL（ご自身で作成したマニュアルのリンクに書き換えてください）
+# ローカルマニュアル設定（プログラムと同じフォルダ内の manual.html を参照）
 # ==============================================================================
-MANUAL_URL = "https://example.com/pdf-processor/manual"
+BASE_DIR = (
+    Path(sys.executable).resolve().parent
+    if getattr(sys, "frozen", False)
+    else Path(__file__).resolve().parent
+)
+MANUAL_URL = (BASE_DIR / "manual.html").as_uri()
 
 
 # --- 外観・カラー定数（サイバーパンクHUD） ---
@@ -375,7 +384,17 @@ class NeuralPdfApp(ctk.CTk):
         return frame
 
     def _open_manual(self):
-        self._log(f"OPENING WEB MANUAL: {MANUAL_URL}")
+        if MANUAL_URL.startswith("file:///"):
+            local_path = url2pathname(unquote(MANUAL_URL.replace("file://", "")))
+            if not os.path.exists(local_path):
+                self._log(f"[WARN] マニュアルが見つかりません: {local_path}")
+                messagebox.showwarning(
+                    "MANUAL NOT FOUND",
+                    f"マニュアルファイルが見つかりません。\nプログラムと同じフォルダに配置してください:\n{local_path}",
+                )
+                return
+
+        self._log(f"OPENING MANUAL: {MANUAL_URL}")
         webbrowser.open(MANUAL_URL)
 
     def _on_mode_change(self, selected_label: str):
