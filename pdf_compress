@@ -1,6 +1,6 @@
 import os
 import threading
-import tkinter as tk
+import time
 from tkinter import filedialog, messagebox
 import customtkinter as ctk
 import fitz  # PyMuPDF
@@ -24,27 +24,31 @@ class CyberGhostCTkApp(ctk.CTk):
     def __init__(self):
         super().__init__()
 
-        self.title("GHOST-ENGINE // v3.0 NEURAL PDF PROCESSOR")
+        self.title("GHOST-ENGINE // v3.2 HIGH-SPEED NEURAL PDF PROCESSOR")
 
-        # 画面解像度・DPIスケーリングを考慮して見切れを防止
+        # 画面解像度に合わせて初期サイズを調整（見切れ防止）
         screen_w = self.winfo_screenwidth()
         screen_h = self.winfo_screenheight()
-        win_w = min(880, int(screen_w * 0.90))
+        win_w = min(900, int(screen_w * 0.90))
         win_h = min(760, int(screen_h * 0.86))
         self.geometry(f"{win_w}x{win_h}")
-        self.minsize(760, 620)
+        self.minsize(780, 620)
         self.configure(fg_color=BG_BASE)
 
         # 状態管理変数
         self.selected_files: list[str] = []
         self.is_processing = False
+        self._last_ui_ts = 0.0
+
         self.mode_map = {
             "COMPRESS (PDF圧縮)": "compress",
             "RASTERIZE (画像書き出し)": "image",
             "MERGE (PDF結合)": "merge",
             "CONVERT (PS/XPS→PDF)": "convert",
         }
+        # (閾値DPI, 変換後DPI, JPEG品質) ※ None は構造最適化のみ（爆速）
         self.preset_map = {
+            "FAST (構造のみ・爆速)": None,
             "SCREEN (超軽量・72dpi)": (96, 72, 50),
             "EBOOK (標準・150dpi)": (180, 150, 75),
             "PRINTER (高画質・300dpi)": (350, 300, 90),
@@ -77,7 +81,7 @@ class CyberGhostCTkApp(ctk.CTk):
         )
         self.header_badge.pack(side="right")
 
-        # --- 2. メインスクロール領域（低解像度環境でも見切れないよう保護） ---
+        # --- 2. メインスクロール領域 ---
         self.main_scroll = ctk.CTkScrollableFrame(
             self,
             fg_color=BG_BASE,
@@ -232,7 +236,7 @@ class CyberGhostCTkApp(ctk.CTk):
         self.percent_label = ctk.CTkLabel(
             status_bar,
             text="0%",
-            width=45,
+            width=48,
             anchor="e",
             font=ctk.CTkFont(family="Consolas", size=11, weight="bold"),
             text_color=TEXT_MAIN,
@@ -404,6 +408,13 @@ class CyberGhostCTkApp(ctk.CTk):
         self.percent_label.configure(text=f"{int(clamped * 100)}%")
         self.status_label.configure(text=text, text_color=color)
 
+    def _push_status(self, progress: float, text: str, color: str = MAGENTA, force: bool = False):
+        """ワーカースレッドから約30fps上限で滑らかにステータス更新を予約"""
+        now = time.monotonic()
+        if force or (now - self._last_ui_ts) >= 0.03:
+            self._last_ui_ts = now
+            self.after(0, lambda p=progress, t=text, c=color: self._update_status(p, t, c))
+
     def _start_processing(self):
         if self.is_processing:
             return
@@ -416,6 +427,7 @@ class CyberGhostCTkApp(ctk.CTk):
             return
 
         self.is_processing = True
+        self._last_ui_ts = 0.0
         self.run_btn.configure(state="disabled", text="⏳ PROCESSING SEQUENCE...")
         self.header_badge.configure(text="[ PROCESSING... ]", text_color=MAGENTA)
         self._update_status(0.0, "⚡ INITIALIZING // 処理を開始しています...", MAGENTA)
@@ -423,6 +435,7 @@ class CyberGhostCTkApp(ctk.CTk):
         threading.Thread(target=self._worker, args=(out_dir,), daemon=True).start()
 
     def _worker(self, out_dir: str):
+        t0 = time.perf_counter()
         try:
             mode = self.current_mode
             if mode == "compress":
@@ -434,8 +447,9 @@ class CyberGhostCTkApp(ctk.CTk):
             elif mode == "convert":
                 self._task_convert(out_dir)
 
-            self.after(0, lambda: self._update_status(1.0, "✔ COMPLETE // 全処理が完了しました", GREEN))
-            self.after(0, lambda: self._log("SEQUENCE COMPLETE. ALL TASKS FINISHED."))
+            elapsed = time.perf_counter() - t0
+            self.after(0, lambda: self._update_status(1.0, f"✔ COMPLETE // 完了 ({elapsed:.2f}s)", GREEN))
+            self.after(0, lambda: self._log(f"SEQUENCE COMPLETE IN {elapsed:.2f}s."))
         except Exception as e:
             err_msg = str(e)
             self.after(0, lambda: self._update_status(0.0, f"✖ ERROR // {err_msg[:45]}", MAGENTA))
@@ -446,31 +460,109 @@ class CyberGhostCTkApp(ctk.CTk):
             self.after(0, lambda: self.header_badge.configure(text="[ SYSTEM ONLINE ]", text_color=GREEN))
 
     def _task_compress(self, out_dir: str):
-        thresh, target_dpi, quality = self.preset_map[self.preset_var.get()]
-        total = len(self.selected_files)
+        preset_cfg = self.preset_map[self.preset_var.get()]
+        total_files = len(self.selected_files)
 
-        for idx, path in enumerate(self.selected_files):
+        for f_idx, path in enumerate(self.selected_files):
             fname = os.path.basename(path)
-            prog = idx / total
-            self.after(
-                0,
-                lambda p=prog, f=fname, i=idx + 1: self._update_status(
-                    p, f"⚡ COMPRESSING [{i}/{total}] {f}", MAGENTA
-                ),
-            )
-
             base = os.path.splitext(fname)[0]
             out_path = os.path.join(out_dir, f"{base}_optimized.pdf")
             orig_size = os.path.getsize(path)
 
+            file_start = f_idx / total_files
+            file_span = 1.0 / total_files
+
             with fitz.open(path) as doc:
-                if hasattr(doc, "rewrite_images"):
-                    doc.rewrite_images(
-                        dpi_threshold=thresh,
-                        dpi_target=target_dpi,
-                        quality=quality,
-                    )
-                doc.save(out_path, garbage=4, deflate=True, clean=True)
+                page_count = max(1, len(doc))
+
+                if preset_cfg is not None:
+                    thresh, target_dpi, quality = preset_cfg
+
+                    # --- フェーズ1: 全ページを走査し、画像XREFごとに最大実効DPIを収集 (0% -> 25%) ---
+                    # key: xref -> [first_page_idx, width, height, max_eff_dpi]
+                    image_candidates: dict[int, list] = {}
+
+                    for p_idx in range(len(doc)):
+                        local_p = 0.25 * ((p_idx + 1) / page_count)
+                        self._push_status(
+                            file_start + file_span * local_p,
+                            f"⚡ [{f_idx + 1}/{total_files}] {fname} // ページ解析 ({p_idx + 1}/{len(doc)}p)",
+                        )
+
+                        page = doc[p_idx]
+                        for img in page.get_images(full=False):
+                            xref, smask, w, h, bpc = img[0], img[1], img[2], img[3], img[4]
+                            # 1bit白黒画像や極小アイコン、アルファマスク付きは高速化のためスキップ
+                            if smask != 0 or bpc == 1 or (w <= 128 and h <= 128):
+                                continue
+
+                            rects = page.get_image_rects(xref)
+                            if rects:
+                                max_dpi = max(
+                                    max(w / (r.width / 72.0), h / (r.height / 72.0))
+                                    for r in rects
+                                    if r.width > 1 and r.height > 1
+                                ) if any(r.width > 1 and r.height > 1 for r in rects) else 0.0
+                            else:
+                                max_dpi = max(w / (595.0 / 72.0), h / (842.0 / 72.0))
+
+                            if xref not in image_candidates:
+                                image_candidates[xref] = [p_idx, w, h, max_dpi]
+                            elif max_dpi > image_candidates[xref][3]:
+                                image_candidates[xref][3] = max_dpi
+
+                    # 閾値DPIを超える重い画像だけを抽出
+                    targets = [
+                        (xref, info[0], info[1], info[2], info[3])
+                        for xref, info in image_candidates.items()
+                        if info[3] > thresh
+                    ]
+
+                    # --- フェーズ2: 重複排除済みXREF単位で一括リサイズ・JPEG再圧縮 (25% -> 85%) ---
+                    num_targets = len(targets)
+                    for i_idx, (xref, first_p, w, h, eff_dpi) in enumerate(targets):
+                        local_p = 0.25 + 0.60 * ((i_idx + 1) / num_targets)
+                        self._push_status(
+                            file_start + file_span * local_p,
+                            f"⚡ [{f_idx + 1}/{total_files}] {fname} // 画像圧縮 ({i_idx + 1}/{num_targets}枚)",
+                        )
+
+                        try:
+                            raw_len = len(doc.xref_stream_raw(xref))
+                            if raw_len < 15_000:  # 15KB未満はスキップ
+                                continue
+
+                            scale = target_dpi / eff_dpi
+                            new_w = max(1, int(w * scale))
+                            new_h = max(1, int(h * scale))
+
+                            pix = fitz.Pixmap(doc, xref)
+                            if pix.colorspace is not None and pix.colorspace.n > 3:
+                                converted = fitz.Pixmap(fitz.csRGB, pix)
+                                pix = converted
+                            if pix.alpha:
+                                no_alpha = fitz.Pixmap(pix, 0)
+                                pix = no_alpha
+
+                            scaled = fitz.Pixmap(pix, new_w, new_h)
+                            pix = None  # メモリ即解放
+
+                            jpg_bytes = scaled.tobytes("jpeg", jpg_quality=quality)
+                            scaled = None
+
+                            # 元データより10%以上軽くなった場合のみ差し替え
+                            if len(jpg_bytes) < raw_len * 0.9:
+                                doc[first_p].replace_image(xref, stream=jpg_bytes)
+                        except Exception:
+                            continue
+
+                # --- フェーズ3: 高速ストリーム最適化保存 (85% -> 100%) ---
+                self._push_status(
+                    file_start + file_span * 0.88,
+                    f"⚡ [{f_idx + 1}/{total_files}] {fname} // PDF高速保存中...",
+                    force=True,
+                )
+                doc.save(out_path, garbage=2, deflate=True)
 
             new_size = os.path.getsize(out_path)
             ratio = (1 - new_size / orig_size) * 100 if orig_size > 0 else 0
@@ -489,19 +581,18 @@ class CyberGhostCTkApp(ctk.CTk):
             fname = os.path.basename(path)
             base = os.path.splitext(fname)[0]
             with fitz.open(path) as doc:
-                page_count = len(doc)
+                page_count = max(1, len(doc))
                 for p_idx, page in enumerate(doc):
-                    prog = (f_idx + (p_idx / max(1, page_count))) / total_files
-                    self.after(
-                        0,
-                        lambda pr=prog, f=fname, p=p_idx + 1, pc=page_count: self._update_status(
-                            pr, f"⚡ RASTERIZING {f} (Page {p}/{pc})", MAGENTA
-                        ),
+                    prog = (f_idx + ((p_idx + 1) / page_count)) / total_files
+                    self._push_status(
+                        prog,
+                        f"⚡ [{f_idx + 1}/{total_files}] {fname} // 画像出力 ({p_idx + 1}/{len(doc)}p)",
                     )
                     pix = page.get_pixmap(dpi=dpi)
                     pix.save(os.path.join(out_dir, f"{base}_p{p_idx + 1:03d}.{fmt}"))
+                    pix = None
 
-            msg = f"RASTERIZED: {fname} -> {page_count} {fmt.upper()} page(s) @ {dpi}DPI"
+            msg = f"RASTERIZED: {fname} -> {len(doc)} {fmt.upper()} page(s) @ {dpi}DPI"
             self.after(0, lambda m=msg: self._log(m))
 
     def _task_merge(self, out_dir: str):
@@ -509,44 +600,71 @@ class CyberGhostCTkApp(ctk.CTk):
             self.after(0, lambda: self._log("[WARN] 結合には2つ以上のファイルが必要です。"))
             return
 
-        total = len(self.selected_files)
+        # 全ファイルの総ページ数を事前取得して滑らかな進捗を実現
+        page_counts = []
+        for path in self.selected_files:
+            with fitz.open(path) as d:
+                page_counts.append(len(d))
+        total_pages = max(1, sum(page_counts))
+
+        processed_pages = 0
         with fitz.open() as merged:
             for idx, path in enumerate(self.selected_files):
                 fname = os.path.basename(path)
-                prog = idx / total
-                self.after(
-                    0,
-                    lambda p=prog, f=fname, i=idx + 1: self._update_status(
-                        p, f"⚡ MERGING [{i}/{total}] {f}", MAGENTA
-                    ),
-                )
                 with fitz.open(path) as src:
-                    merged.insert_pdf(src)
+                    p_len = len(src)
+                    # 10ページ単位でチャンク結合し、高速性と進捗粒度を両立
+                    step = 10
+                    for start in range(0, p_len, step):
+                        end = min(p_len - 1, start + step - 1)
+                        merged.insert_pdf(src, from_page=start, to_page=end)
+                        processed_pages += (end - start + 1)
+                        prog = 0.90 * (processed_pages / total_pages)
+                        self._push_status(
+                            prog,
+                            f"⚡ MERGING [{idx + 1}/{len(self.selected_files)}] {fname} ({processed_pages}/{total_pages}p)",
+                        )
 
-            self.after(0, lambda: self._update_status(0.9, "⚡ SAVING MERGED PDF...", MAGENTA))
+            self._push_status(0.92, "⚡ SAVING MERGED PDF...", force=True)
             out_path = os.path.join(out_dir, "merged_output.pdf")
-            merged.save(out_path, garbage=3, deflate=True)
+            merged.save(out_path, garbage=2, deflate=True)
 
-        self.after(0, lambda: self._log(f"MERGED: {total} files -> {out_path}"))
+        self.after(0, lambda: self._log(f"MERGED: {len(self.selected_files)} files ({total_pages}p) -> {out_path}"))
 
     def _task_convert(self, out_dir: str):
-        total = len(self.selected_files)
+        total_files = len(self.selected_files)
         for idx, path in enumerate(self.selected_files):
             fname = os.path.basename(path)
-            prog = idx / total
-            self.after(
-                0,
-                lambda p=prog, f=fname, i=idx + 1: self._update_status(
-                    p, f"⚡ CONVERTING [{i}/{total}] {f}", MAGENTA
-                ),
-            )
-
             base = os.path.splitext(fname)[0]
             out_path = os.path.join(out_dir, f"{base}_converted.pdf")
+
+            file_start = idx / total_files
+            file_span = 1.0 / total_files
+
+            self._push_status(
+                file_start + file_span * 0.10,
+                f"⚡ [{idx + 1}/{total_files}] {fname} // ドキュメント変換中...",
+                force=True,
+            )
             with fitz.open(path) as src:
                 pdf_bytes = src.convert_to_pdf()
-            with fitz.open("pdf", pdf_bytes) as out_doc:
-                out_doc.save(out_path, garbage=3, deflate=True)
+
+            with fitz.open("pdf", pdf_bytes) as pdf_src, fitz.open() as out_doc:
+                p_len = max(1, len(pdf_src))
+                for p in range(len(pdf_src)):
+                    out_doc.insert_pdf(pdf_src, from_page=p, to_page=p)
+                    prog = file_start + file_span * (0.20 + 0.65 * ((p + 1) / p_len))
+                    self._push_status(
+                        prog,
+                        f"⚡ [{idx + 1}/{total_files}] {fname} // ページ構築 ({p + 1}/{len(pdf_src)}p)",
+                    )
+
+                self._push_status(
+                    file_start + file_span * 0.90,
+                    f"⚡ [{idx + 1}/{total_files}] {fname} // PDF保存中...",
+                    force=True,
+                )
+                out_doc.save(out_path, garbage=2, deflate=True)
 
             self.after(0, lambda f=fname, o=os.path.basename(out_path): self._log(f"CONVERTED: {f} -> {o}"))
 
