@@ -1,9 +1,21 @@
 import os
+import re
+import struct
+import tempfile
 import threading
 import time
+import tkinter as tk
+import webbrowser
+import zlib
 from tkinter import filedialog, messagebox
 import customtkinter as ctk
 import fitz  # PyMuPDF
+
+
+# ==============================================================================
+# WebマニュアルURL（ご自身で作成したマニュアルのリンクに書き換えてください）
+# ==============================================================================
+MANUAL_URL = "https://example.com/ghost-engine/manual"
 
 
 # --- 外観・カラー定数（サイバーパンクHUD） ---
@@ -20,20 +32,87 @@ TEXT_MAIN = "#E2F1F8"     # メインテキスト
 TEXT_DIM = "#64748B"      # サブテキスト
 
 
+def build_cyber_icon_bytes() -> tuple[bytes, bytes]:
+    """外部ファイル・追加ライブラリ不要で近未来HUDアイコン(PNG / ICO)を動的生成"""
+    size = 64
+    cx = cy = (size - 1) / 2.0
+    rows = bytearray()
+
+    for y in range(size):
+        rows.append(0)  # PNG filter type: None
+        for x in range(size):
+            dx = abs(x - cx)
+            dy = abs(y - cy)
+            # マンハッタン距離（ひし形HUDフレーム）とユークリッド距離（コア発光）
+            diamond = dx + dy
+            dist = (dx * dx + dy * dy) ** 0.5
+
+            if diamond > 30.5:
+                # 角丸・ひし形外側の透過領域
+                r, g, b, a = 0, 0, 0, 0
+            elif 27.5 <= diamond <= 30.5:
+                # 外周ネオンシアンリング
+                r, g, b, a = 0, 240, 255, 255
+            elif 23.0 <= diamond < 27.5:
+                # ダークスペースギャップ
+                r, g, b, a = 6, 9, 19, 255
+            elif 19.5 <= diamond < 23.0:
+                # インナーフレーム
+                r, g, b, a = 0, 139, 153, 255
+            elif dist <= 6.5:
+                # 中心のコア（ネオングリーン〜ホワイト発光）
+                r, g, b, a = 180, 255, 235, 255
+            elif dist <= 11.5:
+                # コア周囲のネオンシアンオーラ
+                r, g, b, a = 0, 240, 255, 255
+            elif (dx < 1.5 or dy < 1.5) and 11.5 < diamond < 19.5:
+                # 十字レティクルライン
+                r, g, b, a = 0, 190, 210, 255
+            else:
+                # 内部ダークパネル
+                r, g, b, a = 12, 18, 34, 255
+
+            rows.extend((r, g, b, a))
+
+    def png_chunk(tag: bytes, data: bytes) -> bytes:
+        crc = zlib.crc32(tag + data) & 0xFFFFFFFF
+        return struct.pack("!I", len(data)) + tag + data + struct.pack("!I", crc)
+
+    ihdr = struct.pack("!IIBBBBB", size, size, 8, 6, 0, 0, 0)
+    png_data = (
+        b"\x89PNG\r\n\x1a\n"
+        + png_chunk(b"IHDR", ihdr)
+        + png_chunk(b"IDAT", zlib.compress(bytes(rows), level=6))
+        + png_chunk(b"IEND", b"")
+    )
+
+    # PNG内包型のWindows用ICOコンテナを構築
+    ico_header = struct.pack("<HHH", 0, 1, 1)
+    ico_entry = struct.pack("<BBBBHHII", size, size, 0, 0, 1, 32, len(png_data), 22)
+    ico_data = ico_header + ico_entry + png_data
+    return png_data, ico_data
+
+
 class CyberGhostCTkApp(ctk.CTk):
     def __init__(self):
         super().__init__()
 
-        self.title("GHOST-ENGINE // v3.2 HIGH-SPEED NEURAL PDF PROCESSOR")
+        self.title("GHOST-ENGINE // v3.5 NEURAL PDF PROCESSOR")
 
         # 画面解像度に合わせて初期サイズを調整（見切れ防止）
         screen_w = self.winfo_screenwidth()
         screen_h = self.winfo_screenheight()
-        win_w = min(900, int(screen_w * 0.90))
-        win_h = min(760, int(screen_h * 0.86))
+        win_w = min(920, int(screen_w * 0.90))
+        win_h = min(770, int(screen_h * 0.86))
         self.geometry(f"{win_w}x{win_h}")
-        self.minsize(780, 620)
+        self.minsize(800, 630)
         self.configure(fg_color=BG_BASE)
+
+        # オリジナルアイコン生成＆適用（CTkデフォルト上書き対策のため遅延再適用も実行）
+        self._icon_photo = None
+        self._ico_path = None
+        self._init_custom_icon()
+        self.after(250, self._apply_window_icon)
 
         # 状態管理変数
         self.selected_files: list[str] = []
@@ -41,25 +120,53 @@ class CyberGhostCTkApp(ctk.CTk):
         self._last_ui_ts = 0.0
 
         self.mode_map = {
-            "COMPRESS (PDF圧縮)": "compress",
-            "RASTERIZE (画像書き出し)": "image",
-            "MERGE (PDF結合)": "merge",
-            "CONVERT (PS/XPS→PDF)": "convert",
+            "COMPRESS (圧縮)": "compress",
+            "SPLIT (項番分割)": "split",
+            "RASTERIZE (画像化)": "image",
+            "MERGE (結合)": "merge",
+            "CONVERT (変換)": "convert",
         }
-        # (閾値DPI, 変換後DPI, JPEG品質) ※ None は構造最適化のみ（爆速）
         self.preset_map = {
             "FAST (構造のみ・爆速)": None,
             "SCREEN (超軽量・72dpi)": (96, 72, 50),
             "EBOOK (標準・150dpi)": (180, 150, 75),
             "PRINTER (高画質・300dpi)": (350, 300, 90),
         }
+        self.split_level_map = {
+            "Lv.1 (大項目のみ)": 1,
+            "Lv.1-2 (中項目まで)": 2,
+            "Lv.1-3 (小項目まで)": 3,
+            "ALL (全階層)": 99,
+        }
 
         self.current_mode = "compress"
         self.preset_var = ctk.StringVar(value="EBOOK (標準・150dpi)")
+        self.split_level_var = ctk.StringVar(value="Lv.1 (大項目のみ)")
         self.img_fmt_var = ctk.StringVar(value="PNG")
         self.dpi_var = ctk.IntVar(value=150)
 
         self._build_layout()
+
+    def _init_custom_icon(self):
+        try:
+            png_bytes, ico_bytes = build_cyber_icon_bytes()
+            self._icon_photo = tk.PhotoImage(data=png_bytes)
+            ico_file = os.path.join(tempfile.gettempdir(), "ghost_engine_hud.ico")
+            with open(ico_file, "wb") as f:
+                f.write(ico_bytes)
+            self._ico_path = ico_file
+            self._apply_window_icon()
+        except Exception:
+            pass
+
+    def _apply_window_icon(self):
+        try:
+            if self._icon_photo is not None:
+                self.iconphoto(True, self._icon_photo)
+            if self._ico_path and os.name == "nt" and os.path.exists(self._ico_path):
+                self.iconbitmap(self._ico_path)
+        except Exception:
+            pass
 
     def _build_layout(self):
         # --- 1. トップヘッダー（固定） ---
@@ -73,8 +180,27 @@ class CyberGhostCTkApp(ctk.CTk):
             text_color=CYAN,
         ).pack(side="left")
 
+        # 右側エリア：Webマニュアルボタン ＋ オンラインバッジ
+        right_box = ctk.CTkFrame(header, fg_color="transparent")
+        right_box.pack(side="right")
+
+        ctk.CTkButton(
+            right_box,
+            text="? MANUAL",
+            width=96,
+            height=26,
+            corner_radius=6,
+            fg_color=BG_INNER,
+            hover_color="#005F6B",
+            border_width=1,
+            border_color=CYAN,
+            text_color=CYAN,
+            font=ctk.CTkFont(family="Consolas", size=11, weight="bold"),
+            command=self._open_manual,
+        ).pack(side="right", padx=(12, 0))
+
         self.header_badge = ctk.CTkLabel(
-            header,
+            right_box,
             text="[ SYSTEM ONLINE ]",
             font=ctk.CTkFont(family="Consolas", size=12, weight="bold"),
             text_color=GREEN,
@@ -166,7 +292,7 @@ class CyberGhostCTkApp(ctk.CTk):
             text_color=TEXT_MAIN,
             font=ctk.CTkFont(family="Consolas", size=12, weight="bold"),
         )
-        self.mode_seg.set("COMPRESS (PDF圧縮)")
+        self.mode_seg.set("COMPRESS (圧縮)")
         self.mode_seg.pack(fill="x", padx=14, pady=(6, 8))
 
         self.opt_frame = ctk.CTkFrame(
@@ -270,6 +396,10 @@ class CyberGhostCTkApp(ctk.CTk):
         ).pack(anchor="w", padx=14, pady=(8, 0))
         return frame
 
+    def _open_manual(self):
+        self._log(f"OPENING WEB MANUAL: {MANUAL_URL}")
+        webbrowser.open(MANUAL_URL)
+
     def _on_mode_change(self, selected_label: str):
         self.current_mode = self.mode_map[selected_label]
         self._render_options()
@@ -303,6 +433,29 @@ class CyberGhostCTkApp(ctk.CTk):
                 font=ctk.CTkFont(family="Consolas", size=11),
             )
             preset_seg.pack(side="left", fill="x", expand=True)
+
+        elif self.current_mode == "split":
+            ctk.CTkLabel(
+                row,
+                text="TOC LEVEL:",
+                font=ctk.CTkFont(family="Consolas", size=11, weight="bold"),
+                text_color=CYAN,
+            ).pack(side="left", padx=(0, 10))
+
+            level_seg = ctk.CTkSegmentedButton(
+                row,
+                values=list(self.split_level_map.keys()),
+                variable=self.split_level_var,
+                height=28,
+                corner_radius=6,
+                fg_color=BG_BASE,
+                selected_color="#006D77",
+                selected_hover_color="#008B99",
+                unselected_color=BG_BASE,
+                text_color=TEXT_MAIN,
+                font=ctk.CTkFont(family="Consolas", size=11),
+            )
+            level_seg.pack(side="left", fill="x", expand=True)
 
         elif self.current_mode == "image":
             ctk.CTkLabel(
@@ -440,6 +593,8 @@ class CyberGhostCTkApp(ctk.CTk):
             mode = self.current_mode
             if mode == "compress":
                 self._task_compress(out_dir)
+            elif mode == "split":
+                self._task_split_by_toc(out_dir)
             elif mode == "image":
                 self._task_rasterize(out_dir)
             elif mode == "merge":
@@ -477,9 +632,6 @@ class CyberGhostCTkApp(ctk.CTk):
 
                 if preset_cfg is not None:
                     thresh, target_dpi, quality = preset_cfg
-
-                    # --- フェーズ1: 全ページを走査し、画像XREFごとに最大実効DPIを収集 (0% -> 25%) ---
-                    # key: xref -> [first_page_idx, width, height, max_eff_dpi]
                     image_candidates: dict[int, list] = {}
 
                     for p_idx in range(len(doc)):
@@ -492,17 +644,16 @@ class CyberGhostCTkApp(ctk.CTk):
                         page = doc[p_idx]
                         for img in page.get_images(full=False):
                             xref, smask, w, h, bpc = img[0], img[1], img[2], img[3], img[4]
-                            # 1bit白黒画像や極小アイコン、アルファマスク付きは高速化のためスキップ
                             if smask != 0 or bpc == 1 or (w <= 128 and h <= 128):
                                 continue
 
                             rects = page.get_image_rects(xref)
-                            if rects:
+                            valid_rects = [r for r in rects if r.width > 1 and r.height > 1]
+                            if valid_rects:
                                 max_dpi = max(
                                     max(w / (r.width / 72.0), h / (r.height / 72.0))
-                                    for r in rects
-                                    if r.width > 1 and r.height > 1
-                                ) if any(r.width > 1 and r.height > 1 for r in rects) else 0.0
+                                    for r in valid_rects
+                                )
                             else:
                                 max_dpi = max(w / (595.0 / 72.0), h / (842.0 / 72.0))
 
@@ -511,14 +662,12 @@ class CyberGhostCTkApp(ctk.CTk):
                             elif max_dpi > image_candidates[xref][3]:
                                 image_candidates[xref][3] = max_dpi
 
-                    # 閾値DPIを超える重い画像だけを抽出
                     targets = [
                         (xref, info[0], info[1], info[2], info[3])
                         for xref, info in image_candidates.items()
                         if info[3] > thresh
                     ]
 
-                    # --- フェーズ2: 重複排除済みXREF単位で一括リサイズ・JPEG再圧縮 (25% -> 85%) ---
                     num_targets = len(targets)
                     for i_idx, (xref, first_p, w, h, eff_dpi) in enumerate(targets):
                         local_p = 0.25 + 0.60 * ((i_idx + 1) / num_targets)
@@ -529,7 +678,7 @@ class CyberGhostCTkApp(ctk.CTk):
 
                         try:
                             raw_len = len(doc.xref_stream_raw(xref))
-                            if raw_len < 15_000:  # 15KB未満はスキップ
+                            if raw_len < 15_000:
                                 continue
 
                             scale = target_dpi / eff_dpi
@@ -538,25 +687,21 @@ class CyberGhostCTkApp(ctk.CTk):
 
                             pix = fitz.Pixmap(doc, xref)
                             if pix.colorspace is not None and pix.colorspace.n > 3:
-                                converted = fitz.Pixmap(fitz.csRGB, pix)
-                                pix = converted
+                                pix = fitz.Pixmap(fitz.csRGB, pix)
                             if pix.alpha:
-                                no_alpha = fitz.Pixmap(pix, 0)
-                                pix = no_alpha
+                                pix = fitz.Pixmap(pix, 0)
 
                             scaled = fitz.Pixmap(pix, new_w, new_h)
-                            pix = None  # メモリ即解放
+                            pix = None
 
                             jpg_bytes = scaled.tobytes("jpeg", jpg_quality=quality)
                             scaled = None
 
-                            # 元データより10%以上軽くなった場合のみ差し替え
                             if len(jpg_bytes) < raw_len * 0.9:
                                 doc[first_p].replace_image(xref, stream=jpg_bytes)
                         except Exception:
                             continue
 
-                # --- フェーズ3: 高速ストリーム最適化保存 (85% -> 100%) ---
                 self._push_status(
                     file_start + file_span * 0.88,
                     f"⚡ [{f_idx + 1}/{total_files}] {fname} // PDF高速保存中...",
@@ -570,6 +715,81 @@ class CyberGhostCTkApp(ctk.CTk):
                 f"COMPRESSED: {os.path.basename(out_path)} | "
                 f"{self._fmt_size(orig_size)} -> {self._fmt_size(new_size)} ({ratio:.1f}% SAVED)"
             )
+            self.after(0, lambda m=msg: self._log(m))
+
+    def _task_split_by_toc(self, out_dir: str):
+        """選択された項番（しおり・アウトライン）レベルごとにPDFを分割"""
+        max_level = self.split_level_map[self.split_level_var.get()]
+        total_files = len(self.selected_files)
+
+        for f_idx, path in enumerate(self.selected_files):
+            fname = os.path.basename(path)
+            base = os.path.splitext(fname)[0]
+            file_start = f_idx / total_files
+            file_span = 1.0 / total_files
+
+            with fitz.open(path) as doc:
+                total_pages = len(doc)
+                toc = doc.get_toc(simple=True)  # [[lvl, title, page], ...]
+
+                # 指定レベル以下で有効なページ番号を持つ項番を抽出
+                entries = [
+                    (lvl, title.strip(), max(0, min(total_pages - 1, page - 1)))
+                    for lvl, title, page in toc
+                    if lvl <= max_level and page >= 1
+                ]
+
+                if not entries:
+                    self.after(
+                        0,
+                        lambda f=fname: self._log(
+                            f"[WARN] しおり(目次データ)が見つかりません: {f}"
+                        ),
+                    )
+                    continue
+
+                # 同一ページに複数見出しが連続する場合の重複整理（先頭の見出しを優先）
+                dedup_entries: list[tuple[int, str, int]] = []
+                for lvl, title, start_p in entries:
+                    if not dedup_entries or start_p > dedup_entries[-1][2]:
+                        dedup_entries.append((lvl, title, start_p))
+
+                # 開始・終了ページ区間の構築
+                sections: list[tuple[str, int, int]] = []
+                if dedup_entries[0][2] > 0:
+                    sections.append(("FRONT_MATTER", 0, dedup_entries[0][2] - 1))
+
+                for idx, (lvl, title, start_p) in enumerate(dedup_entries):
+                    end_p = (
+                        dedup_entries[idx + 1][2] - 1
+                        if idx + 1 < len(dedup_entries)
+                        else total_pages - 1
+                    )
+                    if end_p >= start_p:
+                        sections.append((title, start_p, end_p))
+
+                num_sec = max(1, len(sections))
+                pad = max(2, len(str(num_sec)))
+
+                for s_idx, (title, start_p, end_p) in enumerate(sections):
+                    prog = file_start + file_span * ((s_idx + 1) / num_sec)
+                    self._push_status(
+                        prog,
+                        f"⚡ [{f_idx + 1}/{total_files}] {fname} // 分割中 ({s_idx + 1}/{num_sec}): {title[:20]}",
+                    )
+
+                    safe_title = self._sanitize_filename(title)
+                    seq_no = 0 if (title == "FRONT_MATTER" and start_p == 0) else (
+                        s_idx if sections[0][0] == "FRONT_MATTER" else s_idx + 1
+                    )
+                    out_name = f"{base}_{seq_no:0{pad}d}_{safe_title}.pdf"
+                    out_path = os.path.join(out_dir, out_name)
+
+                    with fitz.open() as part_doc:
+                        part_doc.insert_pdf(doc, from_page=start_p, to_page=end_p)
+                        part_doc.save(out_path, garbage=2, deflate=True)
+
+            msg = f"SPLIT COMPLETE: {fname} -> {len(sections)} file(s) (Level <= {max_level})"
             self.after(0, lambda m=msg: self._log(m))
 
     def _task_rasterize(self, out_dir: str):
@@ -600,7 +820,6 @@ class CyberGhostCTkApp(ctk.CTk):
             self.after(0, lambda: self._log("[WARN] 結合には2つ以上のファイルが必要です。"))
             return
 
-        # 全ファイルの総ページ数を事前取得して滑らかな進捗を実現
         page_counts = []
         for path in self.selected_files:
             with fitz.open(path) as d:
@@ -613,7 +832,6 @@ class CyberGhostCTkApp(ctk.CTk):
                 fname = os.path.basename(path)
                 with fitz.open(path) as src:
                     p_len = len(src)
-                    # 10ページ単位でチャンク結合し、高速性と進捗粒度を両立
                     step = 10
                     for start in range(0, p_len, step):
                         end = min(p_len - 1, start + step - 1)
@@ -667,6 +885,11 @@ class CyberGhostCTkApp(ctk.CTk):
                 out_doc.save(out_path, garbage=2, deflate=True)
 
             self.after(0, lambda f=fname, o=os.path.basename(out_path): self._log(f"CONVERTED: {f} -> {o}"))
+
+    @staticmethod
+    def _sanitize_filename(name: str, max_len: int = 50) -> str:
+        cleaned = re.sub(r'[\\/:*?"<>|\r\n\t]+', "_", name).strip(" ._")
+        return (cleaned[:max_len] if cleaned else "SECTION")
 
     @staticmethod
     def _fmt_size(size_bytes: int) -> str:
